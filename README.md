@@ -15,8 +15,8 @@ works on every platform, and the package became usable as a real installable
 module.
 
 ```js
-const printing = require('printing');       // CommonJS
-// import { getPrinters } from 'printing';  // ES modules
+const printing = require('node-printing');  // CommonJS
+// import { getPrinters } from 'node-printing';  // ES modules
 
 console.log(printing.getPrinters());
 
@@ -55,7 +55,7 @@ printing.setJob('office', jobId, 'CANCEL');
 The addon is compiled on install:
 
 ```bash
-npm install printing
+npm install node-printing
 ```
 
 If the compile step is skipped (or you change the C++ sources), rebuild it:
@@ -87,7 +87,7 @@ Windows, CUPS on Linux and macOS. Two consequences are worth knowing:
 ## Quick start
 
 ```js
-const printing = require('printing');
+const printing = require('node-printing');
 
 // 1. what is out there?
 const printers = printing.getPrinters();
@@ -119,7 +119,7 @@ printing.setJob(defaultPrinter.name, jobId, 'CANCEL');
 ES modules work exactly the same:
 
 ```js
-import { getPrinters, printFile } from 'printing';
+import { getPrinters, printFile } from 'node-printing';
 ```
 
 ## API reference
@@ -235,6 +235,7 @@ Windows-only commands are reported by an error naming the supported ones.
 | `TEXT` | `"TEXT"` | `text/plain` |
 | `PDF` | `"PDF"` | `application/pdf` |
 | `POSTSCRIPT` | `"POSTSCRIPT"` | `application/postscript` |
+| `XPS_PASS` | `"XPS_PASS"` | — |
 | `JPEG` | — | `image/jpeg` |
 | `PNG` | — | `image/png` |
 | `COMMAND` | — | `application/vnd.cups-command` |
@@ -262,12 +263,33 @@ or class does not exist.` (CUPS) or `StartDocPrinter failed: code: 1801,
 message: The printer name is invalid.` (Winspool). Argument problems throw a
 `TypeError` instead. Nothing fails silently and nothing crashes the process.
 
+Two parts of that text are stable and safe to match on, because the addon writes
+them itself:
+
+- an unknown queue always reads `printer not found: <queue name> (...)` on both
+  platforms. The Win32 detail after it is formatted by the operating system, so
+  it arrives in the language of the machine (`El nombre de la impresora no es
+  válido`, `Der Druckername ist ungültig`...).
+- the queue name is always quoted exactly as you passed it.
+
+Everything else in a spooler message is server text and may change between
+versions.
+
+### No spooler, no default queue
+
+`getDefaultPrinterName()` returns `""` and `getDefaultPrinter()` returns `null`
+when the spooler is running and no default queue is configured. When there is no
+spooler at all (no CUPS daemon, no Windows print service) they throw the same
+actionable error `getPrinters()` throws, instead of pretending that no default
+queue exists — the two situations need different fixes.
+
 ## Testing
 
 ```bash
 npm test              # smoke test + spooler test
 npm run test:smoke    # loads the addon, checks the API and argument validation
 npm run test:spooler  # exercises the real queues of this machine
+npm run test:e2e      # Linux: compiles and prints against a real CUPS in Docker
 ```
 
 - `test/smoke.cjs` needs **no** printer: it verifies that the addon loads, that
@@ -298,8 +320,9 @@ docker build -t node-printing-build test/docker
 docker run --rm -v "$PWD":/work node-printing-build bash test/docker/e2e-cups.sh
 ```
 
-GitHub Actions runs the smoke test on Linux, Windows and macOS, plus this end to
-end test on Linux (see `.github/workflows/ci.yml`).
+GitHub Actions runs the smoke test on Linux, Windows and macOS, the spooler
+suite on Windows and macOS, this end to end test on Linux, and a check that the
+published tarball carries the sources (see `.github/workflows/ci.yml`).
 
 ## Architecture
 
@@ -347,8 +370,9 @@ The 1.x API only worked on Windows and returned partially filled objects. The
   `job.user` come back empty for other clients. Set `JobPrivateValues none` in
   `cupsd.conf` if every client has to see them. This is server behaviour, not a
   limitation of this package: CUPS hides those values from `lpstat` too.
-- macOS is built and tested in CI but was developed against Linux CUPS; PPD
-  defaults come from the same API on both.
+- macOS is built and runs the smoke and spooler suites in CI; the printing
+  paths were developed against Linux CUPS, so a print job on a physical macOS
+  queue is still unproven. PPD defaults come from the same API on both.
 - `position` and `totalPages` are Windows-only concepts in practice: CUPS does
   not always report them, so they can stay `0`.
 - On Windows `processingTime` is never reported by the spooler (always `null`),
@@ -361,6 +385,13 @@ The 1.x API only worked on Windows and returned partially filled objects. The
 - `getJobs()` without a queue name asks every queue in turn (the IPP `Get-Jobs`
   operation requires a `printer-uri`), so on a server with many queues it is one
   request per queue; a queue that disappears meanwhile is skipped.
+- `getPrinterDriverOptions()` is fed by different sources: on CUPS the defaults
+  and the available choices come from the PPD, while Windows returns the raw
+  `PrinterDriverData` records of the queue, where every stored value is reported
+  as `true` because Winspool has no *selected choice* concept. Several drivers
+  (WSD queues among them) store nothing there and the result is `{}`; for paper,
+  duplex, colour and quality use `getPrinterDevMode()`, which is filled from the
+  DEVMODE on Windows and from the PPD on CUPS.
 - The addon has no prebuilt binaries: it compiles on install, so a toolchain is
   required on the target machine.
 
