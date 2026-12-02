@@ -47,11 +47,14 @@
                 [
                     "OS!=\"win\"",
                     {
+                        # cups-config is not installed everywhere: macOS ships
+                        # the headers in the SDK, so an empty result is fine and
+                        # the linker is pointed at -lcups directly.
                         "include_dirs": [
-                            "<!@(cups-config --cflags)"
+                            "<!@(cups-config --cflags 2>/dev/null || true)"
                         ],
                         "libraries": [
-                            "<!@(cups-config --libs)"
+                            "<!@(cups-config --libs 2>/dev/null || echo -lcups)"
                         ],
                         "cflags": [
                             "-Wall"
