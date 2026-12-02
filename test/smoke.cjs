@@ -91,13 +91,40 @@ check('getPrinters returns an array (or reports a spooler problem)', () => {
 });
 
 check('getDefaultPrinterName returns a string', () => {
-  const name = printing.getDefaultPrinterName();
-  assert.equal(typeof name, 'string');
+  try {
+    assert.equal(typeof printing.getDefaultPrinterName(), 'string');
+  } catch (error) {
+    // No spooler at all is an error, not an empty default queue: the message
+    // is the same actionable one getPrinters() throws.
+    assert.ok(error instanceof Error, 'must throw an Error');
+    assert.ok(error.message.length > 0, 'the error must carry a message');
+    console.log('       no spooler, so no default queue: ' + error.message);
+  }
 });
 
 check('getDefaultPrinter returns an object or null', () => {
-  const printer = printing.getDefaultPrinter();
-  assert.ok(printer === null || typeof printer === 'object', 'must be an object or null');
+  try {
+    const printer = printing.getDefaultPrinter();
+    assert.ok(printer === null || typeof printer === 'object', 'must be an object or null');
+  } catch (error) {
+    assert.ok(error instanceof Error, 'must throw an Error');
+    assert.ok(error.message.length > 0, 'the error must carry a message');
+    console.log('       no spooler, so no default queue: ' + error.message);
+  }
+});
+
+check('an unknown queue is reported, naming the queue', () => {
+  try {
+    printing.getPrinter('node-printing-no-such-queue');
+    throw new Error('an unknown queue must not be returned');
+  } catch (error) {
+    // The spooler text is localized (Win32 formats it in the OS language), so
+    // only the queue name written by the addon itself is asserted here.
+    assert.ok(
+      error.message.includes('node-printing-no-such-queue'),
+      'the message must name the queue: ' + error.message
+    );
+  }
 });
 
 check('missing or wrong arguments are rejected', () => {
@@ -116,7 +143,7 @@ check('missing or wrong arguments are rejected', () => {
 check('an unsupported data type is refused with the supported list', () => {
   assert.throws(
     () => printing.printDirect('data', 'definitely-not-a-printer', 'doc', 'NOT-A-FORMAT'),
-    /unsupported data type|not supported|unsupported format/i
+    /unsupported (print )?(data )?format|unsupported format/i
   );
 });
 
