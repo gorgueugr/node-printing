@@ -1,0 +1,13 @@
+# Every text file is stored and checked out with LF, so sources, tests and
+# shell scripts are identical on Windows, Linux and macOS. Without this,
+# core.autocrlf=true turns test/docker/*.sh into CRLF and bash inside the
+# container dies with "$'\r': command not found".
+* text=auto eol=lf
+
+# Shell scripts must be LF even when someone adds a rule above.
+*.sh text eol=lf
+*.ppd text eol=lf
+
+# Compiled output and binary fixtures.
+*.node binary
+*.pcl binary
