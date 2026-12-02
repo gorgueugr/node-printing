@@ -143,7 +143,7 @@ check('missing or wrong arguments are rejected', () => {
 check('an unsupported data type is refused with the supported list', () => {
   assert.throws(
     () => printing.printDirect('data', 'definitely-not-a-printer', 'doc', 'NOT-A-FORMAT'),
-    /unsupported (print )?(data )?format|unsupported format/i
+    /unsupported print format "NOT-A-FORMAT"; supported formats are /i
   );
 });
 

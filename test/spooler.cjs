@@ -324,7 +324,7 @@ async function main() {
 
     assert.throws(
       () => printing.setJob(heldPrinter, heldJobId, 'NOT-A-COMMAND'),
-      /wrong job command|not supported/i,
+      /unsupported job command "NOT-A-COMMAND"; supported commands are /i,
       'an unknown job command must be reported'
     );
     checks++;
