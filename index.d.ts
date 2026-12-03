@@ -126,7 +126,15 @@ export interface PrinterDevMode {
   resolutionY: number;
 }
 
-/** Driver options: { optionKeyword: { choice: isSelected } }. */
+/**
+ * Driver options: { optionKeyword: { choice: isSelected } }.
+ *
+ * CUPS fills this from the PPD, so exactly one choice per keyword is selected.
+ * Windows exposes the queue's raw `PrinterDriverData` records, which carry no
+ * selection flag: every stored value is reported as `true`, and drivers that
+ * store nothing there (WSD queues, for example) yield an empty object. Use
+ * `PrinterDevMode` for paper, duplex, colour and quality on Windows.
+ */
 export type PrinterDriverOptions = Record<string, Record<string, boolean>>;
 
 /** Every print queue of the system. */

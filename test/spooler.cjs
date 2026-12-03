@@ -136,9 +136,11 @@ async function main() {
     assert.ok(first !== undefined);
   }
 
+  // The prefix is stable on both backends (Win32 errors are localized, so the
+  // addon writes "printer not found: <name>" itself).
   assert.throws(
     () => printing.getPrinter('node-printing-does-not-exist'),
-    /not[- ]found|no such|does not exist/i,
+    /printer not found: node-printing-does-not-exist/,
     'an unknown queue must be reported'
   );
   checks++;
@@ -322,7 +324,7 @@ async function main() {
 
     assert.throws(
       () => printing.setJob(heldPrinter, heldJobId, 'NOT-A-COMMAND'),
-      /wrong job command|not supported/i,
+      /unsupported job command "NOT-A-COMMAND"; supported commands are /i,
       'an unknown job command must be reported'
     );
     checks++;

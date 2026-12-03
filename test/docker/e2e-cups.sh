@@ -22,16 +22,35 @@ OUT_PPD="${OUT_PPD:-/tmp/nodeprinting-ppd.prn}"
 cd "$WORKDIR"
 
 echo "### 1/7 compile the addon"
+# binding.gyp asks node-addon-api for its include directory, so the dependency
+# has to exist before gyp parses the file: a source-only mount would fail with
+# "Cannot find module 'node-addon-api'".
+if [ ! -d node_modules/node-addon-api ]; then
+    echo "installing node dependencies (node_modules is missing)"
+    if [ -f package-lock.json ]; then
+        npm ci --ignore-scripts --no-audit --no-fund
+    else
+        npm install --ignore-scripts --no-audit --no-fund
+    fi
+fi
 NODEDIR_ARGS=()
 if [ -n "${npm_config_nodedir:-}" ]; then
     NODEDIR_ARGS=(--nodedir="${npm_config_nodedir}")
 fi
 rm -rf build
-npx node-gyp rebuild "${NODEDIR_ARGS[@]}" >/tmp/node-printing-build.log 2>&1 || {
-    echo "compilation failed:"
-    tail -40 /tmp/node-printing-build.log
-    exit 1
-}
+if [ -x ./node_modules/.bin/node-gyp ]; then
+    ./node_modules/.bin/node-gyp rebuild "${NODEDIR_ARGS[@]}" >/tmp/node-printing-build.log 2>&1 || {
+        echo "compilation failed:"
+        tail -40 /tmp/node-printing-build.log
+        exit 1
+    }
+else
+    npx node-gyp rebuild "${NODEDIR_ARGS[@]}" >/tmp/node-printing-build.log 2>&1 || {
+        echo "compilation failed:"
+        tail -40 /tmp/node-printing-build.log
+        exit 1
+    }
+fi
 ls -l build/Release/nodeprinting.node
 
 echo "### 2/7 start cupsd"

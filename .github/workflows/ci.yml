@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The Linux build needs the CUPS development headers.
+      - name: Install CUPS headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcups2-dev
+
+      # `npm ci` compiles the addon through the package's install script.
+      - run: npm ci --no-audit --no-fund
+
+      - run: npm run test:smoke
+
+  spooler:
+    name: Spooler (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            require_spooler: '1'
+          # The macOS runner talks to CUPS, which may be running without any
+          # configured queue: the suite reports SKIPPED instead of failing.
+          - os: macos-latest
+            require_spooler: '0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: npm ci --no-audit --no-fund
+
+      - run: npm run test:spooler
+        env:
+          PRINTING_REQUIRE_SPOOLER: ${{ matrix.require_spooler }}
+
+  e2e:
+    name: End to end (Linux + real CUPS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the test image
+        run: docker build -t node-printing-build test/docker
+
+      # The script installs the node dependencies it needs and then compiles,
+      # starts cupsd, creates the virtual queues and runs the whole suite.
+      - name: Compile, start CUPS and run the suites
+        run: docker run --rm -v "$PWD:/work" node-printing-build bash test/docker/e2e-cups.sh
+
+  package:
+    name: Package contents
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # An addon without prebuilt binaries must ship its C++ sources and
+      # binding.gyp, or it installs cleanly and then fails on the consumer.
+      - name: Check the tarball
+        run: |
+          npm pack --dry-run 2>&1 | tee pack.txt
+          for expected in src/node_printer.cpp src/win/WinPrinterManager.cpp \
+                          src/posix/PosixPrinterManager.cpp binding.gyp index.d.ts; do
+            grep -q "$expected" pack.txt || { echo "missing from the tarball: $expected"; exit 1; }
+          done
+          if grep -qE "test\.pcl|node_modules" pack.txt; then
+            echo "scratch files leaked into the tarball"; exit 1
+          fi

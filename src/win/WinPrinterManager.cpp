@@ -170,6 +170,23 @@ std::string errorWithCode(const std::string &context, DWORD code)
     return stream.str();
 }
 
+/**
+ * Message for a failed OpenPrinterW.
+ *
+ * The text FormatMessageW returns is localized, so callers cannot match on it.
+ * A missing queue is the one failure worth branching on, hence the stable
+ * "printer not found: <name>" prefix (the same wording the CUPS backend uses).
+ */
+std::string queueOpenError(const std::string &name, DWORD code)
+{
+    std::string message = errorWithCode("OpenPrinterW(\"" + name + "\") failed", code);
+    if (code == ERROR_INVALID_PRINTER_NAME)
+    {
+        message = "printer not found: " + name + " (" + message + ")";
+    }
+    return message;
+}
+
 std::string joinList(const std::vector<std::string> &values)
 {
     std::string result;
@@ -1276,7 +1293,7 @@ std::string WinPrinterManager::getOnePrinter(const PrinterName &name, PrinterInf
     if (!handle.open(wideName))
     {
         DWORD code = GetLastError();
-        return errorWithCode("OpenPrinterW(\"" + name + "\") failed", code);
+        return queueOpenError(name, code);
     }
 
     std::vector<PRINTER_INFO_2W> buffer;
@@ -1319,7 +1336,7 @@ std::string WinPrinterManager::getPrinterDevMode(const PrinterName &name, Printe
     if (!handle.open(wideName))
     {
         DWORD code = GetLastError();
-        return errorWithCode("OpenPrinterW(\"" + name + "\") failed", code);
+        return queueOpenError(name, code);
     }
 
     // DocumentPropertiesW(..., NULL, NULL, 0) returns the DEVMODE size, or a
@@ -1421,7 +1438,7 @@ std::string WinPrinterManager::getPrinterDriverOptions(
     if (!handle.open(wideName))
     {
         DWORD code = GetLastError();
-        return errorWithCode("OpenPrinterW(\"" + name + "\") failed", code);
+        return queueOpenError(name, code);
     }
 
     std::vector<PRINTER_ENUM_VALUESW> values;
@@ -1470,7 +1487,7 @@ std::string collectJobsForPrinter(const std::string &printerName, bool includeCo
     if (!handle.open(wideName))
     {
         DWORD code = GetLastError();
-        return errorWithCode("OpenPrinterW(\"" + printerName + "\") failed", code);
+        return queueOpenError(printerName, code);
     }
     HANDLE printerHandle = handle.get();
 
@@ -1580,7 +1597,7 @@ std::string WinPrinterManager::getOneJob(const PrinterName &name, int jobId, Job
     if (!handle.open(wideName))
     {
         DWORD code = GetLastError();
-        return errorWithCode("OpenPrinterW(\"" + name + "\") failed", code);
+        return queueOpenError(name, code);
     }
 
     const DWORD wantedId = static_cast<DWORD>(jobId);
@@ -1641,7 +1658,7 @@ std::string WinPrinterManager::setJob(const PrinterName &name, int jobId,
     if (!handle.open(wideName))
     {
         DWORD code = GetLastError();
-        return errorWithCode("OpenPrinterW(\"" + name + "\") failed", code);
+        return queueOpenError(name, code);
     }
 
     if (!SetJobW(handle.get(), static_cast<DWORD>(jobId), 0, NULL, control))
@@ -1682,7 +1699,7 @@ std::string WinPrinterManager::printDirect(const PrinterName &name, const std::s
     if (!handle.open(wideName))
     {
         DWORD code = GetLastError();
-        return errorWithCode("OpenPrinterW(\"" + name + "\") failed", code);
+        return queueOpenError(name, code);
     }
 
     const std::wstring wideDocumentName = utf8ToWide(docName.empty() ? std::string("print job") : docName);
@@ -1767,7 +1784,7 @@ std::string WinPrinterManager::printFile(const PrinterName &name, const std::str
     if (!handle.open(wideName))
     {
         DWORD code = GetLastError();
-        return errorWithCode("OpenPrinterW(\"" + name + "\") failed", code);
+        return queueOpenError(name, code);
     }
 
     const std::wstring wideDocumentName =

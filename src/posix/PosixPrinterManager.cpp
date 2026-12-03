@@ -1789,7 +1789,7 @@ std::string PosixPrinterManager::setJob(const PrinterName &name, int jobId,
             }
             supported += commands[i];
         }
-        return "wrong job command '" + command + "'. supported commands: " + supported;
+        return "unsupported job command \"" + command + "\"; supported commands are " + supported;
     }
 
     IppClient client;
@@ -1842,7 +1842,7 @@ std::string PosixPrinterManager::sendDocument(const PrinterName &name, const std
             }
             supported += formats[i];
         }
-        return "unsupported data type '" + type + "'. supported types: " + supported;
+        return "unsupported print format \"" + type + "\"; supported formats are " + supported;
     }
 
     std::string queue = queueName(name);

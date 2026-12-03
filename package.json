@@ -1,5 +1,5 @@
 {
-  "name": "printing",
+  "name": "node-printing",
   "version": "2.0.0",
   "description": "Manage printers and print jobs from Node.js: list queues, inspect and control jobs, print raw data, files and documents. Windows (Winspool) and Linux/macOS (CUPS).",
   "type": "module",
@@ -23,6 +23,7 @@
     "src/",
     "binding.gyp",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
@@ -31,10 +32,11 @@
     "build": "node-gyp build",
     "rebuild": "node-gyp rebuild",
     "install": "node-gyp rebuild",
-    "test": "node test/smoke.cjs && node test/api.cjs",
+    "test": "node test/smoke.cjs && node test/spooler.cjs",
     "test:smoke": "node test/smoke.cjs",
-    "test:api": "node test/api.cjs",
+    "test:spooler": "node test/spooler.cjs",
     "test:e2e": "bash test/docker/e2e-cups.sh",
+    "prepublishOnly": "npm test",
     "example": "node examples/list-printers.cjs"
   },
   "keywords": [
@@ -52,6 +54,14 @@
   ],
   "author": "Jorge Soler <gorgueugr@gmail.com>",
   "license": "ISC",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gorgueugr/node-printing.git"
+  },
+  "homepage": "https://github.com/gorgueugr/node-printing#readme",
+  "bugs": {
+    "url": "https://github.com/gorgueugr/node-printing/issues"
+  },
   "engines": {
     "node": ">=18.0.0"
   },
@@ -64,6 +74,6 @@
     "node-addon-api": "^8.3.0"
   },
   "devDependencies": {
-    "node-gyp": "^10.0.0"
+    "node-gyp": "^12.1.0"
   }
 }
