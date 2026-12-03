@@ -51,16 +51,43 @@ printing.setJob('office', jobId, 'CANCEL');
 
 ## Requirements and installation
 
-| Platform | Requirements |
+```bash
+npm install node-printing
+```
+
+The package ships prebuilt addons for the common platforms, so a normal install
+is a download: no compiler, no CUPS headers, no Python.
+
+| Prebuild directory | Platform | Architecture |
+| --- | --- | --- |
+| `prebuilds/win32-x64` | Windows | x64 |
+| `prebuilds/linux-x64` | Linux, glibc | x64 |
+| `prebuilds/darwin-x64` | macOS | Intel |
+| `prebuilds/darwin-arm64` | macOS | Apple silicon |
+
+Everywhere else — Windows and Linux on ARM, Alpine and other musl
+distributions, any architecture missing from that table — `npm install` compiles
+the addon, and then the toolchain below is required:
+
+| Platform | Build requirements |
 | --- | --- |
 | Linux | Node.js >= 18, python3, a C++17 compiler and the CUPS development headers: `sudo apt install libcups2-dev` (Debian/Ubuntu), `sudo dnf install cups-devel` (Fedora/RHEL), `apk add cups-dev` (Alpine). |
 | macOS | Node.js >= 18 and the Xcode command line tools (`xcode-select --install`). CUPS and its headers ship with the system. |
 | Windows | Node.js >= 18 and the Visual Studio Build Tools with the *Desktop development with C++* workload (`npm install --global windows-build-tools` is **not** needed on modern Node). |
 
-The addon is compiled on install:
+The prebuilds are built against N-API v8, which is stable across Node versions:
+one binary covers every supported release (>= 18). They are tied to the platform
+and to its spooler, though — a Linux binary cannot be loaded on Windows — and
+the Linux one is glibc, so it is ignored on musl. `lib/binding.cjs` looks for
+`build/Release` first and for the prebuilds after it, so a local `npm run
+rebuild` always wins, and a prebuild that fails to load falls through to the next
+candidate instead of hiding a working build.
+
+Compile instead of using the shipped binary (after changing the C++ sources, or
+when the prebuild does not run on this machine):
 
 ```bash
-npm install node-printing
+npm rebuild node-printing --build-from-source
 ```
 
 If the compile step is skipped (or you change the C++ sources), rebuild it:
@@ -70,7 +97,10 @@ npm run rebuild
 ```
 
 `node-gyp` is the build tool; it is a devDependency of this package, so no global
-installation is required.
+installation is required. The prebuilds themselves are generated with
+`npm run prebuilds` (prebuildify) and published inside the tarball, not committed
+to git: they are large, they are produced per platform by CI, and a git checkout
+is expected to have a toolchain.
 
 ### Windows, WSL and the Linux build
 
@@ -440,8 +470,10 @@ docker run --rm -v "$PWD":/work node-printing-build bash test/docker/e2e-cups.sh
 ```
 
 GitHub Actions runs the smoke test on Linux, Windows and macOS, the spooler
-suite on Windows and macOS, this end to end test on Linux, and a check that the
-published tarball carries the sources (see `.github/workflows/ci.yml`).
+suite on Windows and macOS, this end to end test on Linux, a matrix job that
+builds the prebuilds for each platform, and a package job that checks the
+tarball carries the sources, the prebuilds and nothing else (see
+`.github/workflows/ci.yml`).
 
 ## Architecture
 
@@ -452,6 +484,8 @@ src/node_printer.cpp              N-API layer, platform independent
 src/win/WinPrinterManager.cpp     Windows backend  (Winspool, DEVMODE, Win32 errors)
 src/posix/PosixPrinterManager.cpp Linux/macOS backend (CUPS, IPP, PPD)
 lib/binding.cjs                   loads the compiled .node, explains build failures
+lib/install.cjs                   install script: prebuild if it matches, else compile
+lib/prebuilds.cjs                 which prebuilds/ files this process can load
 lib/api.cjs                       public JS API
 index.js / index.cjs / index.d.ts ESM, CommonJS and TypeScript entry points
 ```
@@ -511,8 +545,10 @@ The 1.x API only worked on Windows and returned partially filled objects. The
   (WSD queues among them) store nothing there and the result is `{}`; for paper,
   duplex, colour and quality use `getPrinterDevMode()`, which is filled from the
   DEVMODE on Windows and from the PPD on CUPS.
-- The addon has no prebuilt binaries: it compiles on install, so a toolchain is
-  required on the target machine.
+- Prebuilt binaries cover Windows x64, Linux x64 (glibc) and macOS on Intel and
+  Apple silicon. Windows and Linux on ARM, plus musl distributions such as
+  Alpine, compile on install and therefore need a toolchain on the target
+  machine.
 
 ## License
 

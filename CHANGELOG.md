@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Prebuilt addons for Windows x64, Linux x64 (glibc) and macOS on Intel and
+  Apple silicon, shipped inside the tarball. Installing on those platforms no
+  longer needs a C++ toolchain, the CUPS headers or Python; every other
+  platform keeps compiling from source, and
+  `npm rebuild node-printing --build-from-source` forces a compile anywhere.
+- `npm run prebuilds` (prebuildify with `--napi --strip`) and a CI matrix job
+  that builds one prebuild per platform and hands the artifacts to the package
+  job.
+
+### Changed
+
+- `lib/binding.cjs` moves from a single candidate list to staged loading: it
+  asks `node-gyp-build` first (which resolves `build/Release`, then the
+  `prebuilds/<platform>-<arch>` directory) and falls back to its own
+  candidates, and a file that fails to load no longer stops the search: the
+  remaining ones are still tried. A local `npm run rebuild` still wins over a
+  shipped prebuild, and the actionable errors are unchanged.
+- `npm install` no longer runs `node-gyp rebuild` unconditionally: the new
+  `lib/install.cjs` compiles only when no prebuild matches this platform.
+
 ## [2.2.0] - 2026-12-03
 
 ### Added
