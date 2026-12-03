@@ -88,9 +88,33 @@ jobs:
       - name: Compile, start CUPS and run the suites
         run: docker run --rm -v "$PWD:/work" node-printing-build bash test/docker/e2e-cups.sh
 
-  package:
-    name: Package contents
-    runs-on: ubuntu-latest
+  prebuilds:
+    name: Prebuilds (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      # One runner per platform we ship a prebuilt addon for. Each job builds
+      # natively, because the addon links against the platform's spooler
+      # (Winspool or CUPS) and cannot be cross-compiled.
+      #
+      # Not covered, so those users compile on install as before:
+      #  - win32-arm64 and linux-arm64: no stable GitHub runner for Windows on
+      #    ARM, and the Linux one would need a cross toolchain for cups.
+      #  - musl (Alpine): the Linux prebuild is glibc; lib/prebuilds.cjs ignores
+      #    it there rather than load a binary whose shared library is missing.
+      #  - freebsd: not in the package's "os" list.
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+          - name: linux-x64
+            os: ubuntu-latest
+          # macos-latest is arm64; the Intel image is the one still published
+          # for x64, so a Mac on either architecture gets a prebuild.
+          - name: macos-arm64
+            os: macos-latest
+          - name: macos-x64
+            os: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -98,15 +122,72 @@ jobs:
         with:
           node-version: 22
 
-      # An addon without prebuilt binaries must ship its C++ sources and
-      # binding.gyp, or it installs cleanly and then fails on the consumer.
+      - name: Install CUPS headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcups2-dev
+
+      # --ignore-scripts: prebuildify runs node-gyp itself, so there is no point
+      # compiling once for `npm ci` and again for the prebuild.
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+
+      # prebuildify --napi --strip --name nodeprinting, from package.json. The
+      # script is called "prebuilds", not "prebuild": npm would run the latter as
+      # a hook before every `npm run build`.
+      - run: npm run prebuilds
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prebuilds-${{ matrix.name }}
+          path: prebuilds/
+          if-no-files-found: error
+
+  package:
+    name: Package contents
+    runs-on: ubuntu-latest
+    # The prebuilt addons only exist as artifacts, so the tarball check needs
+    # them: an addon that ships no binary has to ship its sources, and one that
+    # ships a binary has to ship it in prebuilds/<platform>-<arch>/.
+    needs: prebuilds
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: prebuilds-*
+          merge-multiple: true
+          path: prebuilds
+
       - name: Check the tarball
         run: |
           npm pack --dry-run 2>&1 | tee pack.txt
           for expected in src/node_printer.cpp src/win/WinPrinterManager.cpp \
-                          src/posix/PosixPrinterManager.cpp binding.gyp index.d.ts; do
+                          src/posix/PosixPrinterManager.cpp binding.gyp index.d.ts \
+                          lib/install.cjs lib/prebuilds.cjs \
+                          prebuilds/win32-x64/nodeprinting.node \
+                          prebuilds/linux-x64/nodeprinting.node \
+                          prebuilds/darwin-arm64/nodeprinting.node \
+                          prebuilds/darwin-x64/nodeprinting.node; do
             grep -q "$expected" pack.txt || { echo "missing from the tarball: $expected"; exit 1; }
           done
           if grep -qE "test\.pcl|node_modules" pack.txt; then
             echo "scratch files leaked into the tarball"; exit 1
           fi
+
+      # The point of the prebuilds: installing the tarball on a covered platform
+      # must not compile. Assert on the build directory being absent rather than
+      # on a timer, because gcc is present here either way.
+      - name: Install the tarball without compiling
+        run: |
+          npm pack
+          mkdir -p "$RUNNER_TEMP/consumer"
+          cd "$RUNNER_TEMP/consumer"
+          npm init -y > /dev/null
+          npm install "$GITHUB_WORKSPACE"/node-printing-*.tgz --no-audit --no-fund
+          if [ -d node_modules/node-printing/build ]; then
+            echo "install compiled from source although a prebuild was shipped"; exit 1
+          fi
+          node -e "const p = require('node-printing'); if (typeof p.getPrinters !== 'function') { throw new Error('addon did not load'); } console.log('loaded without building');"
