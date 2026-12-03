@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-03
+
+### Added
+
+- Queue administration: `pauseQueue()`, `resumeQueue()`, `purgeQueue()` and the
+  generic `setQueueState(printerName, action)`, plus `getSupportedQueueActions()`.
+  Windows uses `SetPrinterW` with `PRINTER_CONTROL_*`, CUPS the IPP operations
+  `Pause-Printer`, `Resume-Printer` and `Purge-Jobs` (the CUPS library no longer
+  exports `cupsEnable`/`cupsDisable`/`cupsPurgeJobs` in 2.4).
+- `setDefaultPrinter(printerName)`: `SetDefaultPrinterW` on Windows,
+  `CUPS-Set-Default` to `/admin/` on CUPS — the same request `lpadmin -d` sends.
+  Both verify the result before returning.
+- An example (`examples/print-with-options.cjs`) showing two jobs with different
+  settings on one queue.
+
+### Changed
+
+- Queue administration reports the two permission cases with actionable text:
+  `cannot administer "<queue>": Windows denied the access (...)` when the queue
+  ACL does not grant `PRINTER_ACCESS_ADMINISTER`, and a hint naming the
+  `lpadmin` group when CUPS refuses the `/admin/` request.
+- A missing queue is reported as `printer not found: <queue>` by every queue
+  action, as the rest of the API already did.
+- The spooler suite is portable: it no longer assumes the test queue is the
+  default one, accepts any driver colour/duplex value, retries the file fixture
+  as `RAW` when a driver refuses `TEXT`, and reports a queue it may not
+  administer as SKIPPED instead of failing.
+
 ## [2.1.0] - 2026-12-03
 
 ### Added

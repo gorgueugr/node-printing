@@ -37,7 +37,13 @@ const api = [
   'getJob',
   'setJob',
   'cancelJob',
+  'setQueueState',
+  'pauseQueue',
+  'resumeQueue',
+  'purgeQueue',
+  'setDefaultPrinter',
   'getSupportedJobCommands',
+  'getSupportedQueueActions',
   'getSupportedPrintFormats',
   'getSupportedPrintOptions',
   'printDirect',
@@ -205,6 +211,26 @@ check('the print options are refused when the platform cannot honour them', () =
   }
   // Either way the error has to name the offending option, never fail silently.
   assert.ok(!printing.getSupportedPrintOptions().includes('pageRange') === (process.platform === 'win32'));
+});
+
+check('getSupportedQueueActions returns the queue actions', () => {
+  const actions = printing.getSupportedQueueActions();
+  assert.ok(Array.isArray(actions) && actions.length > 0, 'must be a non-empty array');
+  for (const name of ['PAUSE', 'RESUME', 'PURGE']) {
+    assert.ok(actions.includes(name), name + ' must be supported on every platform');
+  }
+});
+
+check('queue administration validates its arguments', () => {
+  assert.throws(() => printing.setQueueState(), /printerName is required/);
+  assert.throws(() => printing.pauseQueue(42), /must be a string/);
+  assert.throws(() => printing.setQueueState('printer'), /action is required/);
+  assert.throws(() => printing.setDefaultPrinter(), /printerName is required/);
+  // The action itself is validated by the backend, before any spooler call.
+  assert.throws(
+    () => printing.setQueueState('printer', 'SIDEWAYS'),
+    /unsupported queue action "SIDEWAYS"/
+  );
 });
 
 check('the async print functions return promises', () => {

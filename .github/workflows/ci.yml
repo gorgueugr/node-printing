@@ -46,10 +46,14 @@ jobs:
         include:
           - os: windows-latest
             require_spooler: '1'
+            test_printer: 'Microsoft Print to PDF'
+            held_printer: 'OneNote (Desktop)'
           # The macOS runner talks to CUPS, which may be running without any
           # configured queue: the suite reports SKIPPED instead of failing.
           - os: macos-latest
             require_spooler: '0'
+            test_printer: ''
+            held_printer: ''
     steps:
       - uses: actions/checkout@v4
 
@@ -62,6 +66,11 @@ jobs:
       - run: npm run test:spooler
         env:
           PRINTING_REQUIRE_SPOOLER: ${{ matrix.require_spooler }}
+          # windows-latest always carries both virtual queues. Print to PDF is a
+          # driver rendered queue (keeps the DEVMODE path exercised) and OneNote
+          # keeps its jobs queued, which is what the job control checks need.
+          PRINTING_TEST_PRINTER: ${{ matrix.test_printer }}
+          PRINTING_TEST_HELD_PRINTER: ${{ matrix.held_printer }}
 
   e2e:
     name: End to end (Linux + real CUPS)
