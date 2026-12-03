@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-03
+
+### Changed
+
+- The test suites run on `node:test` instead of a hand-written runner: every
+  check is a named test, a failure no longer hides the checks after it, and the
+  summary and the exit code come from the runner. No new dependency; the
+  assertions are the same ones as before.
+- A test that cannot run (no printer, no PPD queue, a queue the user may not
+  administer) is reported as **skipped with its reason** rather than as a
+  failure or a silent early return.
+- The spooler suite restores the machine in an `after` hook — queue resumed,
+  default queue back, probe jobs deleted — so a failing assertion no longer
+  leaves the printer paused or the default moved.
+
 ## [2.3.0] - 2026-12-03
 
 ### Added
