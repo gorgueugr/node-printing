@@ -1,5 +1,8 @@
 # node-printing
 
+[![npm](https://img.shields.io/npm/v/node-printing.svg)](https://www.npmjs.com/package/node-printing)
+[![CI](https://github.com/gorgueugr/node-printing/actions/workflows/ci.yml/badge.svg)](https://github.com/gorgueugr/node-printing/actions/workflows/ci.yml)
+
 Native Node.js addon (N-API v8) to **manage printers and print jobs** from
 JavaScript on **Windows, Linux and macOS**.
 
