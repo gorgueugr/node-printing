@@ -172,12 +172,15 @@ struct PrintOptions
     std::string orientation;  // "" | PORTRAIT | LANDSCAPE
     std::string pageRange;    // "" | "1-3,7" (CUPS only: no Winspool equivalent)
     int collate = -1;         // -1 = queue default
+    std::string color;        // "" | COLOR | MONOCHROME
+    int numberUp = 0;         // 0 = queue default; 1, 2, 4, 6, 9, 16 pages per sheet
 
     /** True when the caller asked for anything at all. */
     bool empty() const
     {
         return copies <= 0 && duplex.empty() && paperSize.empty() && mediaType.empty() &&
-               orientation.empty() && pageRange.empty() && collate < 0;
+               orientation.empty() && pageRange.empty() && collate < 0 && color.empty() &&
+               numberUp == 0;
     }
 };
 
@@ -277,6 +280,47 @@ inline std::string normalisePrintOptions(PrintOptions &options)
 
     options.paperSize = trimAscii(options.paperSize);
     options.mediaType = trimAscii(options.mediaType);
+
+    if (!options.color.empty())
+    {
+        std::string color = normaliseJobCommand(options.color);
+        if (color == "GREY" || color == "GRAY" || color == "B/W" || color == "BW")
+        {
+            color = "MONOCHROME";
+        }
+        else if (color == "COLOUR")
+        {
+            color = "COLOR";
+        }
+        if (color != "COLOR" && color != "MONOCHROME")
+        {
+            return "unsupported color \"" + options.color +
+                   "\"; accepted values are COLOR, MONOCHROME";
+        }
+        options.color = color;
+    }
+
+    if (options.numberUp != 0)
+    {
+        // N-up is a layout the pages get rearranged into: only the values the
+        // printing systems implement are accepted, so a typo cannot silently print
+        // one page per sheet when four were asked for.
+        const int accepted[] = {1, 2, 4, 6, 9, 16};
+        bool known = false;
+        for (size_t i = 0; i < sizeof(accepted) / sizeof(accepted[0]); ++i)
+        {
+            if (options.numberUp == accepted[i])
+            {
+                known = true;
+                break;
+            }
+        }
+        if (!known)
+        {
+            return "unsupported numberUp \"" + std::to_string(options.numberUp) +
+                   "\"; accepted values are 1, 2, 4, 6, 9, 16 pages per sheet";
+        }
+    }
 
     if (!options.pageRange.empty())
     {

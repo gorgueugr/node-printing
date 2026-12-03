@@ -1,6 +1,6 @@
 {
   "name": "node-printing",
-  "version": "2.3.1",
+  "version": "2.4.0",
   "description": "Manage printers and print jobs from Node.js: list queues, inspect and control jobs, print raw data, files and documents. Windows (Winspool) and Linux/macOS (CUPS).",
   "type": "module",
   "main": "index.cjs",

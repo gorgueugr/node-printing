@@ -2262,6 +2262,27 @@ void appendJobOptions(const PrintOptions &options, int &numOptions, cups_option_
                                            : "separate-documents-uncollated-copies";
         wanted.push_back(collate);
     }
+    if (!options.color.empty())
+    {
+        // IPP print-color-mode, which cups-filters maps onto the driver's
+        // ColorModel; a queue without a PPD still accepts it.
+        Option color;
+        color.name = "print-color-mode";
+        color.value = options.color == "COLOR" ? "color" : "monochrome";
+        wanted.push_back(color);
+    }
+    if (options.numberUp > 0)
+    {
+        // N-up is implemented by cupsd's pdftopdf filter, not by the library: the
+        // pages are rearranged into a grid on one sheet before the driver sees
+        // them, so the same option works for every queue.
+        std::ostringstream stream;
+        stream << options.numberUp;
+        Option numberUp;
+        numberUp.name = "number-up";
+        numberUp.value = stream.str();
+        wanted.push_back(numberUp);
+    }
 
     for (size_t i = 0; i < wanted.size(); ++i)
     {
@@ -2553,6 +2574,8 @@ std::vector<std::string> PosixPrinterManager::getSupportedPrintOptions()
     options.push_back("orientation");
     options.push_back("pageRange");
     options.push_back("collate");
+    options.push_back("color");
+    options.push_back("numberUp");
     return options;
 }
 

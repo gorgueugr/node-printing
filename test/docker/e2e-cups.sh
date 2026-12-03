@@ -18,10 +18,14 @@ QUEUE_ACTIVE="${QUEUE_ACTIVE:-nodeprinting-active}"
 QUEUE_HELD="${QUEUE_HELD:-nodeprinting-held}"
 QUEUE_PPD="${QUEUE_PPD:-nodeprinting-ppd}"
 OUT_PPD="${OUT_PPD:-/tmp/nodeprinting-ppd.prn}"
+# A queue whose backend reports the rendered document (pages, bytes) instead of
+# keeping it, used for the PDF and n-up checks.
+QUEUE_PDF="${QUEUE_PDF:-nodeprinting-render}"
+OUT_PDF="${OUT_PDF:-/tmp/nodeprinting-render.log}"
 
 cd "$WORKDIR"
 
-echo "### 1/7 compile the addon"
+echo "### 1/8 compile the addon"
 # binding.gyp asks node-addon-api for its include directory, so the dependency
 # has to exist before gyp parses the file: a source-only mount would fail with
 # "Cannot find module 'node-addon-api'".
@@ -53,13 +57,17 @@ else
 fi
 ls -l build/Release/nodeprinting.node
 
-echo "### 2/7 start cupsd"
+echo "### 2/8 start cupsd"
 mkdir -p /run/cups
 # A probe backend that writes the received document to the path in the device
 # URI: Debian no longer ships the file: backend, and this makes the printed
 # bytes verifiable.
 install -m 755 -o root -g root "$WORKDIR/test/docker/backend-probe.sh" /usr/lib/cups/backend/npprobe
-ls -l /usr/lib/cups/backend/npprobe
+# Same script, second name: this one reports the page count of what reached the
+# device instead of keeping the bytes, which is how a PDF and its n-up layout are
+# checked. See the mode switch in backend-probe.sh.
+install -m 755 -o root -g root "$WORKDIR/test/docker/backend-probe.sh" /usr/lib/cups/backend/nppdfprobe
+ls -l /usr/lib/cups/backend/npprobe /usr/lib/cups/backend/nppdfprobe
 if [ -f /etc/cups/cups-files.conf ]; then
     # FileDevice is needed for file: URIs.
     sed -i 's/^#*FileDevice.*/FileDevice yes/' /etc/cups/cups-files.conf
@@ -98,7 +106,7 @@ if ! cups_is_up; then
 fi
 lpstat -r
 
-echo "### 3/7 create the virtual queues"
+echo "### 3/8 create the virtual queues"
 rm -f "$OUT_ACTIVE" "$OUT_HELD"
 lpadmin -p "$QUEUE_ACTIVE" -E -v "npprobe:$OUT_ACTIVE" -m raw \
     -D "node-printing e2e queue" -L "test lab" 2>&1
@@ -116,31 +124,60 @@ lpadmin -p "$QUEUE_PPD" -E -v "npprobe:$OUT_PPD" \
     -P "$WORKDIR/test/fixtures/generic-printer.ppd" \
     -D "node-printing PPD queue" 2>&1
 lpadmin -p "$QUEUE_PPD" -o Duplex=DuplexNoTumble -o cupsPrintQuality=High -o PageSize=A4 2>&1
-lpstat -p "$QUEUE_ACTIVE" -p "$QUEUE_HELD" -p "$QUEUE_PPD"
+# A queue whose backend reports what the device receives, used for the PDF and
+# n-up checks: the same PPD, so cupsd runs pdftopdf and the document is laid out
+# before it reaches the backend.
+rm -f "$OUT_PDF"
+lpadmin -p "$QUEUE_PDF" -E -v "nppdfprobe:$OUT_PDF" \
+    -P "$WORKDIR/test/fixtures/generic-printer.ppd" \
+    -D "node-printing rendered queue" 2>&1
+lpstat -p "$QUEUE_ACTIVE" -p "$QUEUE_HELD" -p "$QUEUE_PPD" -p "$QUEUE_PDF"
 
 if [ "${SKIP_TESTS:-0}" = "1" ]; then
     echo "SKIP_TESTS=1: environment ready, not running the test suite"
     exit 0
 fi
 
-echo "### 4/7 smoke test (no printer required)"
+echo "### 4/8 smoke test (no printer required)"
 node --test --test-reporter=spec test/smoke.cjs
 
-echo "### 5/7 spooler test against the real queues"
+echo "### 5/8 the layout filter honours number-up (CUPS itself)"
+# N-up is cupsd's pdftopdf rearranging the pages before the driver sees them, so
+# it is checked against the filter the daemon runs, not against the queue: the
+# chain a queue uses is its own business and not every PPD ends in PDF.
+layout_pages() {
+    # The filters live in CUPS' private directory, not in PATH.
+    /usr/lib/cups/filter/pdftopdf 1 root docs 1 "number-up=$1 PageSize=A4" \
+        "$WORKDIR/test/fixtures/pages-4.pdf" >/tmp/nup.pdf 2>/dev/null
+    pdfinfo /tmp/nup.pdf 2>/dev/null | awk '/^Pages:/ {print $2}'
+}
+for n in 1 2 4; do
+    pages=$(layout_pages "$n")
+    expected=$((4 / n))
+    if [ "$pages" != "$expected" ]; then
+        echo "number-up=$n produced $pages page(s), expected $expected" >&2
+        exit 1
+    fi
+    echo "number-up=$n: 4 pages -> $pages page(s)"
+done
+
+echo "### 6/8 spooler test against the real queues"
 PRINTING_REQUIRE_SPOOLER=1 \
 PRINTING_TEST_PRINTER="$QUEUE_ACTIVE" \
 PRINTING_TEST_HELD_PRINTER="$QUEUE_HELD" \
 PRINTING_TEST_PPD_PRINTER="$QUEUE_PPD" \
 PRINTING_TEST_VERIFY_JOB_METADATA=1 \
 PRINTING_TEST_BACKEND_FILE="$OUT_ACTIVE" \
+PRINTING_TEST_RENDER_PRINTER="$QUEUE_PDF" \
+PRINTING_TEST_RENDER_LOG="$OUT_PDF" \
 node --test --test-reporter=spec test/spooler.cjs
 
-echo "### 6/7 what the queues wrote to disk"
+echo "### 7/8 what the queues wrote to disk"
 ls -l "$OUT_ACTIVE" "$OUT_HELD" 2>&1 || true
 echo "--- first bytes of the active queue output ---"
 head -c 240 "$OUT_ACTIVE" | cat -v
 
-echo "### 7/7 spooler state after the test"
+echo "### 8/8 spooler state after the test"
 lpstat -W all -o 2>&1 | tail -20
 
 echo "E2E OK"
