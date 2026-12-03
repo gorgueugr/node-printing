@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-03
+
+### Added
+
+- `getPrinterCapabilities(printerName)`: what a queue can actually do — the
+  available paper sizes, media types, input slots, duplex and colour modes,
+  resolutions, and whether the platform accepts page ranges per job. It is the
+  counterpart of `getPrinterDevMode()`, which reports the current defaults: a UI
+  can build its drop-downs from these lists, and the values use the
+  `PrinterDevMode` vocabulary so one can be passed straight back to
+  `printDirect()`/`printFile()`.
+  Windows asks the driver with `DeviceCapabilitiesW` (`DC_PAPERS`,
+  `DC_BINS`, `DC_MEDIATYPES`, `DC_ENUMRESOLUTIONS`, `DC_DUPLEX`,
+  `DC_COLORDEVICE`) and translates the codes with the maps `getPrinterDevMode()`
+  already uses, keeping the text of the driver for a size or a tray they do not
+  know. CUPS reads the choices of the queue PPD (`PageSize`, `InputSlot`,
+  `MediaType`, `Duplex`, `Resolution`, `ColorDevice`) and falls back to the IPP
+  `media-supported`, `media-type-supported`, `media-source-supported`,
+  `sides-supported`, `print-color-mode-supported` and
+  `printer-resolution-supported` attributes for a raw queue.
+- A capability the queue does not report is an empty array, not an error: only a
+  missing queue or a dead spooler throws.
+- `PrinterCapabilities` type in `index.d.ts`, and README section "Printer
+  capabilities" with the per platform table and what stays empty and why.
+
+### Changed
+
+- The spooler test checks the shape of the capabilities of the test queue and,
+  for a queue with a PPD, that it lists A4 and long edge duplex.
+
 ## [2.2.0] - 2026-12-03
 
 ### Added

@@ -40,12 +40,13 @@ printing.setJob('office', jobId, 'CANCEL');
 5. [Job commands and print formats per platform](#job-commands-and-print-formats-per-platform)
 6. [Asynchronous printing](#asynchronous-printing)
 7. [Per job print options](#per-job-print-options)
-8. [Queue administration](#queue-administration)
-9. [Errors](#errors)
-10. [Testing](#testing)
-11. [Architecture](#architecture)
-12. [Migrating from the 1.x API](#migrating-from-the-1x-api)
-13. [Limitations](#limitations)
+8. [Printer capabilities](#printer-capabilities)
+9. [Queue administration](#queue-administration)
+10. [Errors](#errors)
+11. [Testing](#testing)
+12. [Architecture](#architecture)
+13. [Migrating from the 1.x API](#migrating-from-the-1x-api)
+14. [Limitations](#limitations)
 
 ---
 
@@ -136,6 +137,7 @@ import { getPrinters, printFile } from 'node-printing';
 | `getDefaultPrinter()` | The default queue as a `PrinterInfo`, or `null`. |
 | `getPrinter(printerName)` | One queue. `"queue/instance"` is accepted on CUPS. |
 | `getPrinterDevMode(printerName)` | Default configuration: paper, orientation, duplex, colour, quality, tray, resolution. |
+| `getPrinterCapabilities(printerName)` | What the queue can do: available paper sizes, media types, trays, duplex and colour modes, resolutions, page range support. |
 | `getPrinterDriverOptions(printerName)` | Driver options as `{ keyword: { choice: selected } }`. Empty object for raw queues. |
 | `getJobs([printerName][, includeCompleted])` | Jobs of one queue, or of every queue when the name is omitted. `includeCompleted` (default `false`) adds finished and cancelled jobs. |
 | `getJob(printerName, jobId)` | One job. |
@@ -220,6 +222,25 @@ Notes:
 
 Duplex follows the printing industry convention: `VERTICAL` is *long edge*
 binding, `HORIZONTAL` is *short edge* binding.
+
+### `PrinterCapabilities`
+
+What the queue can do, as opposed to how it is configured:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `paperSizes` | string[] | Canonical paper names (`'A4'`, `'LETTER'`...) or, for a size the maps do not know, the text of the driver. |
+| `mediaTypes` | string[] | `'Plain'`, `'Glossy'`... |
+| `inputSlots` | string[] | `'Auto'`, `'Tray 1'`, `'Manual'`... |
+| `duplexModes` | string[] | Subset of `'SIMPLEX'`, `'VERTICAL'`, `'HORIZONTAL'`; always contains `'SIMPLEX'`. |
+| `colorModes` | string[] | Subset of `'MONOCHROME'`, `'COLOR'`; always contains `'MONOCHROME'`. |
+| `resolutions` | `Array<{x, y}>` | Supported resolutions in dpi. |
+| `pageRanges` | boolean | `true` when a job can carry a page range (CUPS). |
+| `raw` | `Record<string, string[]>` | What the platform reported, without normalisation. |
+
+Every list is empty when the queue does not report that capability, so a UI can
+build a drop-down from a non-empty list and fall back to something else
+otherwise.
 
 ## Job commands and print formats per platform
 
@@ -338,6 +359,61 @@ than ignored:
   `RAW` and `XPS_PASS` and answer `ERROR_INVALID_DATATYPE` (1804) for `TEXT` or
   `PDF`. `getSupportedPrintFormats()` lists the platform's formats, not the
   driver's.
+
+## Printer capabilities
+
+`getPrinterDevMode()` answers *how is this queue configured right now*.
+`getPrinterCapabilities()` answers *what can it actually do*, so a UI can offer
+drop-downs instead of guessing and a caller can check a value before sending a
+job with it:
+
+```js
+const caps = printing.getPrinterCapabilities('office');
+caps.paperSizes;   // ['A4', 'A5', 'LETTER', 'LEGAL']
+caps.inputSlots;   // ['Auto', 'Tray 1', 'Tray 2', 'Manual']
+caps.duplexModes;  // ['SIMPLEX', 'VERTICAL', 'HORIZONTAL']
+caps.colorModes;   // ['MONOCHROME', 'COLOR']
+caps.resolutions;  // [{ x: 600, y: 600 }, { x: 1200, y: 1200 }]
+caps.pageRanges;   // true on CUPS, false on Windows
+```
+
+The values use the vocabulary of `PrinterDevMode` and `PrintOptions`, so a value
+read from a capability can be passed straight back:
+
+```js
+const caps = printing.getPrinterCapabilities('office');
+if (caps.duplexModes.includes('VERTICAL')) {
+  printing.printDirect(data, 'office', 'report', 'PDF', { duplex: 'VERTICAL' });
+}
+```
+
+| Capability | Windows (Winspool / GDI) | Linux & macOS (CUPS) |
+| --- | --- | --- |
+| `paperSizes` | `DeviceCapabilitiesW` with `DC_PAPERS`/`DC_PAPERNAMES`: the codes are mapped to the canonical names of the rest of the API, a size the maps do not know keeps the text of the driver | the `*PageSize` choices of the PPD, normalised (`A4`, `LETTER`...); a raw queue falls back to IPP `media-supported` |
+| `mediaTypes` | `DC_MEDIATYPES`/`DC_MEDIATYPENAMES` | the `*MediaType` choices of the PPD; a raw queue falls back to IPP `media-type-supported` |
+| `inputSlots` | `DC_BINS`/`DC_BINNAMES` | the `*InputSlot` choices of the PPD; a raw queue falls back to IPP `media-source-supported` |
+| `duplexModes` | `DC_DUPLEX`: `1` reports duplex support. The flag carries no binding, so `VERTICAL` (long edge) and `HORIZONTAL` (short edge) are both listed | the `*Duplex` choices of the PPD (`DuplexNoTumble` → `VERTICAL`, `DuplexTumble` → `HORIZONTAL`); a raw queue falls back to `sides-supported` |
+| `colorModes` | `DC_COLORDEVICE` | `*ColorDevice` plus the `ColorModel` choices; a raw queue falls back to `print-color-mode-supported` |
+| `resolutions` | `DC_ENUMRESOLUTIONS` | the `*Resolution` choices of the PPD; a raw queue falls back to `printer-resolution-supported` |
+| `pageRanges` | `false`: Winspool has no page range for a document | `true`: `page-ranges` is an IPP job attribute |
+| `raw` | the strings of the driver (`paperNames`, `binNames`, `mediaTypeNames`) | the PPD option keywords, or the IPP attribute values for a raw queue |
+
+Notes:
+
+- **Empty lists are normal.** A capability the queue does not report arrives as
+  an empty array, never as an error: only a missing queue or a dead spooler
+  throws. Text-only queues (Microsoft Print to PDF, OneNote) report paper sizes
+  and resolutions but no trays and no media types.
+- **`SIMPLEX` and `MONOCHROME` are always there**: every device can print one
+  sided, and every device can print in grey. `VERTICAL`/`HORIZONTAL` and `COLOR`
+  only appear when the queue reports them.
+- **Windows cannot tell the two duplex bindings apart** (`DC_DUPLEX` is a single
+  yes/no flag), so both are offered when the driver reports duplex support. CUPS
+  reports the exact choices of the PPD.
+- **A driver may answer only part of it.** Modern V4 "class" drivers (the
+  Microsoft IPP class driver, for example) answer the paper and colour
+  questions and often leave media types empty; older GDI drivers answer
+  everything. The `raw` field always carries what the driver actually said.
 
 ## Queue administration
 
