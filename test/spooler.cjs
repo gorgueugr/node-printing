@@ -3,9 +3,9 @@
 /**
  * Spooler test: exercises the real printers of the machine.
  *
- * Without a working spooler the test reports SKIPPED and exits 0, so it can run
- * on any machine. Set these environment variables to make it strict and to test
- * the printing and job control paths end to end:
+ * Without a working spooler the file reports itself as skipped and exits 0, so it
+ * can run on any machine. Set these environment variables to make it strict and
+ * to test the printing and job control paths end to end:
  *
  *   PRINTING_REQUIRE_SPOOLER=1     fail (instead of skip) when there is no spooler
  *   PRINTING_TEST_PRINTER=name     queue used for the print tests
@@ -17,14 +17,35 @@
  *                                    CUPS hides them from everybody but the job
  *                                    owner unless JobPrivateValues is set to
  *                                    none, so this is off by default.
+ *
+ * Built on node:test. The three things that buys over the hand-written runner:
+ * a failure is reported by the name of the check instead of as a truncated story,
+ * one broken check no longer hides the ones after it, and the `after` hook below
+ * puts the machine back the way it was (queue resumed, default queue restored,
+ * probe jobs deleted) even when an assertion fails halfway.
  */
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { test, describe, before, after } = require('node:test');
 
 const printing = require('../index.cjs');
+
+/**
+ * Prints data attached to a test.
+ *
+ * `t.diagnostic()` only exists from Node 18.17: on an older 18.x the suite still
+ * has to run, so the message falls back to stdout.
+ */
+function diag(t, message) {
+  if (typeof t.diagnostic === 'function') {
+    t.diagnostic(message);
+  } else {
+    console.log('  ~ ' + message);
+  }
+}
+
 
 const requireSpooler = process.env.PRINTING_REQUIRE_SPOOLER === '1';
 const testPrinter = process.env.PRINTING_TEST_PRINTER || '';
@@ -33,36 +54,25 @@ const backendFile = process.env.PRINTING_TEST_BACKEND_FILE || '';
 const ppdPrinter = process.env.PRINTING_TEST_PPD_PRINTER || '';
 const verifyJobMetadata = process.env.PRINTING_TEST_VERIFY_JOB_METADATA === '1';
 
-let checks = 0;
+/** What the suite has to undo when it ends, whatever happened in between. */
+const state = {
+  printers: [],
+  originalDefault: '',
+  pausedQueue: '',
+  probeJobs: [],
+};
 
-function ok(name, value) {
-  checks++;
-  assert.ok(value, name);
-  console.log('  ok   ' + name);
-}
+/** The document every byte-for-byte check in this file looks for. */
+const payload = Buffer.from('node-printing e2e ' + Date.now() + '\n', 'utf8');
 
-function equal(name, actual, expected) {
-  checks++;
-  assert.equal(actual, expected, name + ': expected ' + expected + ', got ' + actual);
-  console.log('  ok   ' + name);
-}
+const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-function skip(message) {
-  console.log('SKIPPED: ' + message);
-  process.exit(0);
-}
-
-function sleep(milliseconds) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
+/** Polls `predicate` until it returns something truthy, or fails the test. */
 async function waitFor(description, predicate, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const result = await predicate();
     if (result) {
-      checks++;
-      console.log('  ok   ' + description);
       return result;
     }
     if (Date.now() > deadline) {
@@ -80,6 +90,14 @@ function readBackendFile() {
   }
 }
 
+function readBackendLog() {
+  try {
+    return fs.readFileSync(backendFile + '.options', 'utf8');
+  } catch (error) {
+    return '';
+  }
+}
+
 /** Number of times `needle` appears in `haystack`. */
 function countOccurrences(haystack, needle) {
   let count = 0;
@@ -91,597 +109,856 @@ function countOccurrences(haystack, needle) {
   return count;
 }
 
-async function main() {
-  console.log('node-printing spooler test (' + process.platform + '-' + process.arch + ')');
-
-  /* ---------------------------------------------------------------- */
-  /* listing                                                          */
-  /* ---------------------------------------------------------------- */
-
-  let printers;
-  try {
-    printers = printing.getPrinters();
-  } catch (error) {
-    if (requireSpooler) {
-      throw error;
-    }
-    skip('no usable spooler: ' + error.message);
+/**
+ * Skips the current test unless `condition` holds, and says why.
+ *
+ * node:test has a static `skip` option, but the permission to administer a queue
+ * is only known once the suite has tried it, so those tests decide at run time.
+ */
+function needs(condition, reason, t) {
+  if (condition) {
+    return true;
   }
-
-  ok('getPrinters() returns an array', Array.isArray(printers));
-  console.log('       ' + printers.length + ' queue(s) found');
-
-  for (const printer of printers) {
-    assert.equal(typeof printer.name, 'string');
-    assert.ok(printer.name.length > 0, 'every queue must have a name');
-    assert.ok(
-      ['idle', 'processing', 'stopped', 'unknown'].includes(printer.state),
-      'unexpected state: ' + printer.state
-    );
-    assert.ok(Array.isArray(printer.statusArray));
-    assert.equal(typeof printer.isDefault, 'boolean');
-    assert.equal(typeof printer.acceptsJobs, 'boolean');
-  }
-  if (printers.length > 0) {
-    checks++;
-    console.log('  ok   every queue has a valid shape');
-  }
-
-  const defaultName = printing.getDefaultPrinterName();
-  ok('getDefaultPrinterName() returns a string', typeof defaultName === 'string');
-  if (defaultName) {
-    const first = printers[0];
-    const printed = printing.getPrinter(defaultName);
-    equal('getPrinter(default) returns that queue', printed.name, defaultName);
-    assert.ok(first !== undefined);
-  }
-
-  // The prefix is stable on both backends (Win32 errors are localized, so the
-  // addon writes "printer not found: <name>" itself).
-  assert.throws(
-    () => printing.getPrinter('node-printing-does-not-exist'),
-    /printer not found: node-printing-does-not-exist/,
-    'an unknown queue must be reported'
-  );
-  checks++;
-  console.log('  ok   unknown queues are reported as errors');
-
-  /* ---------------------------------------------------------------- */
-  /* one queue in detail                                              */
-  /* ---------------------------------------------------------------- */
-
-  if (!testPrinter) {
-    console.log('no PRINTING_TEST_PRINTER set: listing checks only');
-    console.log('spooler test: ' + checks + ' checks passed');
-    return;
-  }
-
-  const printer = printing.getPrinter(testPrinter);
-  equal('getPrinter(' + testPrinter + ') name', printer.name, testPrinter);
-  ok('getPrinter() reports a device uri', typeof printer.uri === 'string');
-  ok('getPrinter() reports options', typeof printer.options === 'object');
-  // The invariant, not a fixed queue: isDefault agrees with the default lookup.
-  equal('the default flag matches the default queue',
-        printer.isDefault, printing.getDefaultPrinterName() === testPrinter);
-
-  try {
-    // A raw queue has no PPD: it can only report what IPP exposes.
-    const devMode = printing.getPrinterDevMode(testPrinter);
-    ok('getPrinterDevMode() returns an object', typeof devMode === 'object');
-    console.log('       ' + JSON.stringify(devMode));
-    // Every queue reports a colour mode; which one depends on its driver.
-    ok('the colour mode is one of the documented values',
-       ['MONOCHROME', 'COLOR'].includes(devMode.color));
-    ok('the duplex mode is one of the documented values',
-       ['SIMPLEX', 'VERTICAL', 'HORIZONTAL'].includes(devMode.duplex));
-  } catch (error) {
-    if (requireSpooler) {
-      throw error;
-    }
-    console.log('       getPrinterDevMode unavailable: ' + error.message);
-  }
-
-  const driverOptions = printing.getPrinterDriverOptions(testPrinter);
-  ok('getPrinterDriverOptions() returns an object', typeof driverOptions === 'object');
-
-  /* ---------------------------------------------------------------- */
-  /* printer capabilities                                             */
-  /* ---------------------------------------------------------------- */
-
-  const capabilities = printing.getPrinterCapabilities(testPrinter);
-  console.log('       capabilities ' + JSON.stringify(capabilities));
-  ok('getPrinterCapabilities() returns an object', typeof capabilities === 'object');
-  // The shape is the contract: every field present, every list an array of
-  // strings (empty when the queue does not report that capability).
-  for (const field of ['paperSizes', 'mediaTypes', 'inputSlots', 'duplexModes', 'colorModes']) {
-    ok(field + ' is an array of strings',
-       Array.isArray(capabilities[field]) &&
-         capabilities[field].every((value) => typeof value === 'string' && value.length > 0));
-  }
-  ok('resolutions is an array of {x,y} pairs',
-     Array.isArray(capabilities.resolutions) &&
-       capabilities.resolutions.every(
-         (entry) => Number.isInteger(entry.x) && Number.isInteger(entry.y) && entry.x > 0
-       ));
-  ok('pageRanges is a boolean', typeof capabilities.pageRanges === 'boolean');
-  ok('raw is an object', typeof capabilities.raw === 'object' && capabilities.raw !== null);
-  // One sided printing and grey are things every device can do.
-  ok('duplexModes always lists SIMPLEX', capabilities.duplexModes.includes('SIMPLEX'));
-  ok('colorModes always lists MONOCHROME', capabilities.colorModes.includes('MONOCHROME'));
-  ok(
-    'duplexModes only uses the documented values',
-    capabilities.duplexModes.every((mode) => ['SIMPLEX', 'VERTICAL', 'HORIZONTAL'].includes(mode))
-  );
-  ok(
-    'colorModes only uses the documented values',
-    capabilities.colorModes.every((mode) => ['MONOCHROME', 'COLOR'].includes(mode))
-  );
-  // Host queues usually report nothing here; a queue that does must answer.
-  if (capabilities.mediaTypes.length > 0) {
-    console.log('       media types: ' + capabilities.mediaTypes.join(', '));
-  }
-  if (capabilities.inputSlots.length > 0) {
-    console.log('       input slots: ' + capabilities.inputSlots.join(', '));
-  }
-
-  if (ppdPrinter) {
-    // This queue is configured with a PPD, so every default comes from it:
-    // PageSize A4, Duplex long edge and cupsPrintQuality High are set by the
-    // end to end script through lpadmin.
-    const ppdDevMode = printing.getPrinterDevMode(ppdPrinter);
-    console.log('       ppd devMode ' + JSON.stringify(ppdDevMode));
-    equal('the PPD paper size is reported', ppdDevMode.paperSize, 'A4');
-    equal('the PPD duplex default is reported', ppdDevMode.duplex, 'VERTICAL');
-    equal('the PPD colour default is reported', ppdDevMode.color, 'MONOCHROME');
-    equal('the PPD quality default is reported', ppdDevMode.printQuality, 'HIGH');
-    equal('the PPD tray default is reported', ppdDevMode.defaultSource, 'Auto');
-    equal('the PPD media type default is reported', ppdDevMode.mediaType, 'Plain');
-    equal('the PPD resolution is reported', ppdDevMode.resolutionX, 600);
-    equal('the PPD device name is the queue name', ppdDevMode.deviceName, ppdPrinter);
-
-    const ppdOptions = printing.getPrinterDriverOptions(ppdPrinter);
-    ok('the PPD driver options are listed', Object.keys(ppdOptions).length > 0);
-    ok(
-      'the marked PageSize choice is the default one',
-      ppdOptions.PageSize && ppdOptions.PageSize.A4 === true && ppdOptions.PageSize.Letter === false
-    );
-    ok(
-      'the marked Duplex choice is the configured one',
-      ppdOptions.Duplex &&
-        ppdOptions.Duplex.DuplexNoTumble === true &&
-        ppdOptions.Duplex.None === false
-    );
-    ok(
-      'the marked quality choice is the configured one',
-      ppdOptions.cupsPrintQuality &&
-        ppdOptions.cupsPrintQuality.High === true &&
-        ppdOptions.cupsPrintQuality.Normal === false
-    );
-
-    // The same queue reports what it can do, read from the PPD choices.
-    const ppdCapabilities = printing.getPrinterCapabilities(ppdPrinter);
-    console.log('       ppd capabilities ' + JSON.stringify(ppdCapabilities));
-    ok('the PPD capabilities list A4', ppdCapabilities.paperSizes.includes('A4'));
-    ok(
-      'the PPD capabilities list the other page sizes',
-      ['A5', 'LETTER', 'LEGAL'].every((size) => ppdCapabilities.paperSizes.includes(size))
-    );
-    ok(
-      'the PPD capabilities include long edge duplex',
-      ppdCapabilities.duplexModes.includes('VERTICAL') &&
-        ppdCapabilities.duplexModes.includes('HORIZONTAL')
-    );
-    ok('the PPD capabilities list the trays', ppdCapabilities.inputSlots.includes('Tray 1'));
-    ok('the PPD capabilities list the media types', ppdCapabilities.mediaTypes.includes('Glossy'));
-    ok(
-      'the PPD capabilities list the resolutions',
-      ppdCapabilities.resolutions.some((entry) => entry.x === 600 && entry.y === 600)
-    );
-    ok('the PPD capabilities list the colour modes', ppdCapabilities.colorModes.includes('COLOR'));
-    equal('the PPD capabilities report page range support', ppdCapabilities.pageRanges, true);
-    ok(
-      'the raw capabilities keep the PPD keywords',
-      Array.isArray(ppdCapabilities.raw.PageSize) &&
-        ppdCapabilities.raw.PageSize.includes('A4') &&
-        ppdCapabilities.raw.Duplex.includes('DuplexNoTumble')
-    );
-  } else {
-    console.log('no PRINTING_TEST_PPD_PRINTER set: PPD checks skipped');
-  }
-
-  /* ---------------------------------------------------------------- */
-  /* printing                                                         */
-  /* ---------------------------------------------------------------- */
-
-  const payload = Buffer.from('node-printing e2e ' + Date.now() + '\n', 'utf8');
-  const jobId = printing.printDirect(payload, testPrinter, 'node-printing raw probe', 'RAW');
-  ok('printDirect() returns a job id', Number.isInteger(jobId) && jobId > 0);
-  console.log('       job id ' + jobId);
-
-  const job = await waitFor('the job shows up in getJobs()', () => {
-    const jobs = printing.getJobs(testPrinter, true);
-    return jobs.find((entry) => entry.id === jobId) || false;
-  });
-  if (verifyJobMetadata) {
-    equal('the job title is reported', job.name, 'node-printing raw probe');
-    ok('the submitting user is reported', job.user.length > 0);
-  } else if (job.name === '') {
-    console.log(
-      '  note CUPS hides job-name/job-originating-user-name from non owners ' +
-        '(JobPrivateValues), so the title is empty here'
-    );
-  } else {
-    equal('the job title is reported', job.name, 'node-printing raw probe');
-  }
-  equal('the job belongs to the queue', job.printerName, testPrinter);
-  ok('the job format is reported', job.format === 'RAW' || job.format.length > 0);
-  ok('the job size matches the payload', job.size >= payload.length);
-  ok('the job has a spooler state', typeof job.state === 'string');
-
-  const fetched = printing.getJob(testPrinter, jobId);
-  equal('getJob() returns the same job', fetched.id, jobId);
-
-  // Listing every queue at once is a documented call: getJobs() without a name.
-  const allJobs = printing.getJobs(true);
-  ok(
-    'getJobs() without a queue lists the jobs of every queue',
-    Array.isArray(allJobs) && allJobs.some((entry) => entry.id === jobId)
-  );
-
-  /* ---------------------------------------------------------------- */
-  /* per job print options                                            */
-  /* ---------------------------------------------------------------- */
-
-  // The CUPS backend receives the resolved attributes as "key=value" pairs and
-  // the copy count as its fourth argument, so the queue output is the proof that
-  // the options travelled from the library through IPP to the device.
-  const supportsOptions = printing.getSupportedPrintOptions();
-  ok('getSupportedPrintOptions() lists copies and duplex',
-     supportsOptions.includes('copies') && supportsOptions.includes('duplex'));
-
-  if (backendFile && supportsOptions.includes('pageRange')) {
-    const optionsLog = backendFile + '.options';
-    const marker = 'options-probe-' + Date.now();
-
-    const optionsJob = printing.printDirect(Buffer.from(marker + '\n'), testPrinter, marker, 'RAW', {
-      copies: 2,
-      duplex: 'HORIZONTAL',
-      paperSize: 'A5',
-      mediaType: 'Plain',
-      orientation: 'LANDSCAPE',
-      pageRange: '1-2',
-      collate: true,
-    });
-    ok('printDirect() accepts a full option set', Number.isInteger(optionsJob) && optionsJob > 0);
-
-    const record = await waitFor('the queue ran with the requested attributes', () => {
-      let text = '';
-      try {
-        text = fs.readFileSync(optionsLog, 'utf8');
-      } catch (error) {
-        return false;
-      }
-      const at = text.indexOf('document-name-supplied=' + marker);
-      if (at === -1) {
-        return false;
-      }
-      const start = text.lastIndexOf('--- job ---', at);
-      return start === -1 ? false : text.slice(start, text.indexOf('--- job ---', at + 1) === -1 ? undefined : text.indexOf('--- job ---', at + 1));
-    });
-
-    ok('the copy count reached the queue', /^arg_copies=2$/m.test(record));
-    equal('the duplex mode reached the queue', /sides=two-sided-short-edge/.test(record), true);
-    equal('the paper size reached the queue', /media=A5/.test(record), true);
-    equal('the media type reached the queue', /media-type=Plain/.test(record), true);
-    equal('the orientation reached the queue', /orientation-requested=4/.test(record), true);
-    equal('the page range reached the queue', /page-ranges=1-2/.test(record), true);
-    equal(
-      'the collation reached the queue',
-      /multiple-document-handling=separate-documents-collated-copies/.test(record),
-      true
-    );
-
-    // A job without options must not inherit any of them.
-    const plainMarker = 'options-plain-' + Date.now();
-    printing.printDirect(Buffer.from(plainMarker + '\n'), testPrinter, plainMarker, 'RAW');
-    const plainRecord = await waitFor('the plain job ran without attributes', () => {
-      let text = '';
-      try {
-        text = fs.readFileSync(optionsLog, 'utf8');
-      } catch (error) {
-        return false;
-      }
-      const at = text.indexOf('document-name-supplied=' + plainMarker);
-      if (at === -1) {
-        return false;
-      }
-      const start = text.lastIndexOf('--- job ---', at);
-      return start === -1 ? false : text.slice(start, at + 80);
-    });
-    equal('a job without options sets no sides', /sides=/.test(plainRecord), false);
-    equal('a job without options prints one copy', /^arg_copies=1$/m.test(plainRecord), true);
-  } else if (backendFile) {
-    console.log('no pageRange support on this platform: attribute checks skipped');
-  } else {
-    console.log('no PRINTING_TEST_BACKEND_FILE set: attribute checks skipped');
-  }
-
-  assert.throws(
-    () => printing.getJob(testPrinter, 987654321),
-    /not[- ]found|no such|unknown|does not exist/i,
-    'an unknown job id must be reported'
-  );
-  checks++;
-  console.log('  ok   unknown job ids are reported as errors');
-
-  if (backendFile) {
-    const written = await waitFor('the queue wrote the document to ' + backendFile, () => {
-      const content = readBackendFile();
-      return content.indexOf(payload) !== -1 ? content : false;
-    });
-    ok('the printed bytes contain the bytes that were sent', written.indexOf(payload) !== -1);
-    equal('the document was written exactly once', countOccurrences(written, payload), 1);
-  }
-
-  const fixture = path.join(__dirname, 'fixtures', 'hello.txt');
-  // TEXT is the natural type for a text file, but drivers are free to accept only
-  // RAW and XPS_PASS (Microsoft Print to PDF does), so the fixture is retried as
-  // RAW instead of turning a driver limitation into a library failure.
-  let fileType = 'TEXT';
-  let fileJobId;
-  try {
-    fileJobId = printing.printFile(fixture, 'node-printing file probe', testPrinter, fileType);
-  } catch (error) {
-    fileType = 'RAW';
-    console.log('       the driver refused TEXT (' + error.message.split('\n')[0] + '), using RAW');
-    fileJobId = printing.printFile(fixture, 'node-printing file probe', testPrinter, fileType);
-  }
-  ok('printFile(' + fileType + ') returns a job id', Number.isInteger(fileJobId) && fileJobId > 0);
-
-  if (backendFile) {
-    const fixtureBytes = fs.readFileSync(fixture);
-    const written = await waitFor('the file document reached the queue', () => {
-      const content = readBackendFile();
-      return content.indexOf(fixtureBytes) !== -1 ? content : false;
-    });
-    ok('the file was printed byte for byte', written.indexOf(fixtureBytes) !== -1);
-  }
-
-  const asyncJobId = await printing.printDirectAsync(
-    Buffer.from('async probe\n'),
-    testPrinter,
-    'node-printing async probe',
-    'RAW'
-  );
-  ok('printDirectAsync() resolves with a job id', Number.isInteger(asyncJobId) && asyncJobId > 0);
-
-  assert.throws(
-    () => printing.printFile('/definitely/not/a/file', 'doc', testPrinter, 'TEXT'),
-    /cannot read|no such|not[- ]found|does not exist|failed/i,
-    'a missing file must be reported'
-  );
-  checks++;
-  console.log('  ok   missing files are reported as errors');
-
-  /* ---------------------------------------------------------------- */
-  /* job control                                                      */
-  /* ---------------------------------------------------------------- */
-
-  if (heldPrinter) {
-    const heldPayload = Buffer.from('held probe\n');
-    const heldJobId = printing.printDirect(heldPayload, heldPrinter, 'held probe', 'RAW');
-    ok('a job can be queued on a disabled queue', heldJobId > 0);
-
-    const held = printing.getJobs(heldPrinter, true).find((entry) => entry.id === heldJobId);
-    ok('the held job is visible', held !== undefined);
-    console.log('       held job state: ' + (held && held.state));
-
-    ok('setJob(HOLD) is accepted', printing.setJob(heldPrinter, heldJobId, 'HOLD') === true);
-    ok('setJob(RELEASE) is accepted', printing.setJob(heldPrinter, heldJobId, 'RELEASE') === true);
-    ok('setJob(CANCEL) is accepted', printing.cancelJob(heldPrinter, heldJobId) === true);
-
-    await waitFor('the cancelled job is no longer active', () => {
-      const active = printing.getJobs(heldPrinter, false);
-      return active.find((entry) => entry.id === heldJobId) === undefined;
-    });
-
-    assert.throws(
-      () => printing.setJob(heldPrinter, heldJobId, 'NOT-A-COMMAND'),
-      /unsupported job command "NOT-A-COMMAND"; supported commands are /i,
-      'an unknown job command must be reported'
-    );
-    checks++;
-    console.log('  ok   unknown job commands are reported as errors');
-  } else {
-    console.log('no PRINTING_TEST_HELD_PRINTER set: job control checks skipped');
-  }
-
-  /* ---------------------------------------------------------------- */
-  /* watching jobs                                                    */
-  /* ---------------------------------------------------------------- */
-
-  // A watch can only report a job that stays in the listing between two polls,
-  // so this block runs against a paused queue: the job is queued and held there
-  // instead of being rendered before the first poll. Pausing is an
-  // administrative operation, and the same permission refusal that skips the
-  // queue administration block below makes this block skip too.
-  let canWatch = true;
-  try {
-    printing.pauseQueue(testPrinter);
-  } catch (error) {
-    if (!/cannot administer|queue administration requires/.test(error.message)) {
-      throw error;
-    }
-    canWatch = false;
-    console.log('SKIPPED job watching: ' + error.message);
-  }
-
-  if (canWatch) {
-    const events = [];
-    const handle = printing.watchJobs(testPrinter, (event) => events.push(event), { intervalMs: 100 });
-    ok('watchJobs() returns a handle with a stop() method', typeof handle.stop === 'function');
-
-    let watchJobId = 0;
-    try {
-      watchJobId = printing.printDirect(
-        Buffer.from('watch probe\n'),
-        testPrinter,
-        'node-printing watch probe',
-        'RAW'
-      );
-      ok('a job queued while watching gets an id', Number.isInteger(watchJobId) && watchJobId > 0);
-
-      const added = await waitFor('the watch reports the new job as added', () => {
-        return events.find((event) => event.type === 'added' && event.job.id === watchJobId) || false;
-      }, 8000);
-      equal('the added event belongs to the watched queue', added.job.printerName, testPrinter);
-      equal('an added job carries no previous snapshot', added.previous, null);
-
-      printing.cancelJob(testPrinter, watchJobId);
-
-      // Winspool reports the cancellation by dropping the job from the listing,
-      // while a queue that keeps its history may report a terminal state first:
-      // both are accepted. The watcher polls with includeCompleted=false, so it is
-      // its own listing that decides — CUPS keeps cancelled jobs in the history
-      // for ever, which is why asking getJobs(name, true) here would never agree.
-      const gone = await waitFor('the watch reports the cancelled job', () => {
-        return (
-          events.find(
-            (entry) =>
-              entry.job.id === watchJobId &&
-              (entry.type === 'removed' ||
-                (entry.type === 'changed' &&
-                  ['canceled', 'aborted', 'completed'].includes(entry.job.state)))
-          ) || false
-        );
-      }, 8000);
-      if (gone.type === 'removed') {
-        equal('a removed job is its own previous snapshot', gone.previous.id, watchJobId);
-      } else {
-        ok('the watch reported the cancellation as a state change', gone.previous !== null);
-      }
-
-      handle.stop();
-      handle.stop(); // stopping twice must not throw
-      ok('the watch reported no error events', events.every((event) => event.type !== 'error'));
-    } finally {
-      try {
-        printing.setJob(testPrinter, watchJobId, 'DELETE');
-      } catch (error) {
-        // Already gone: the cancel above did it.
-      }
-      printing.resumeQueue(testPrinter);
-    }
-  }
-
-  /* ---------------------------------------------------------------- */
-  /* queue administration                                             */
-  /* ---------------------------------------------------------------- */
-
-  const queueActions = printing.getSupportedQueueActions();
-  ok(
-    'getSupportedQueueActions() lists PAUSE, RESUME and PURGE',
-    ['PAUSE', 'RESUME', 'PURGE'].every((action) => queueActions.includes(action))
-  );
-
-  // A queue paused by this test keeps the jobs queued, so pause/purge can be
-  // verified on a single queue, on any platform, without touching its config.
-  // Pausing a queue is an administrative operation: on Windows some queues deny
-  // it to non administrators (Microsoft Print to PDF does, even through WMI), so
-  // a permission refusal is reported as skipped instead of failing the suite.
-  let canAdminister = true;
-  try {
-    equal('pauseQueue() is accepted', printing.pauseQueue(testPrinter), true);
-  } catch (error) {
-    // Match the parts the addon writes itself ("cannot administer ..." on Windows,
-    // "queue administration requires an authenticated CUPS administrator" on CUPS),
-    // never the localized spooler text.
-    if (!/cannot administer|queue administration requires/.test(error.message)) {
-      throw error;
-    }
-    canAdminister = false;
-    console.log('SKIPPED queue administration: ' + error.message);
-  }
-
-  if (canAdminister) {
-    equal('a paused queue reports stopped', printing.getPrinter(testPrinter).state, 'stopped');
-    // Pausing stops the device, not the acceptance of jobs: on Windows the spooler
-    // also flips acceptsJobs, on CUPS that is a separate "Accept-Jobs" setting, so
-    // the value is only reported here.
-    console.log('       acceptsJobs while paused: ' + printing.getPrinter(testPrinter).acceptsJobs);
-
-    const stalledId = printing.printDirect(Buffer.from('stalled probe\n'), testPrinter, 'stalled probe', 'RAW');
-    ok(
-      'a job can be queued on a paused queue',
-      printing.getJobs(testPrinter, true).some((entry) => entry.id === stalledId)
-    );
-
-    equal('purgeQueue() is accepted', printing.purgeQueue(testPrinter), true);
-
-    // The job has to disappear. Winspool documents PRINTER_CONTROL_PURGE as
-    // deleting every queued job, but some drivers keep the document they are
-    // already rendering (Microsoft Print to PDF on the CI runner does), so there
-    // the outcome is reported instead of asserted; CUPS has to remove it.
-    try {
-      await waitFor(
-        'the job queued while paused is gone after purge',
-        (() => {
-          const jobs = printing.getJobs(testPrinter, true);
-          return jobs.some((entry) => entry.id === stalledId) === false;
-        }),
-        8000
-      );
-    } catch (error) {
-      const left = printing.getJobs(testPrinter, true).length;
-      if (process.platform !== 'win32') {
-        throw error;
-      }
-      console.log(
-        '       note: this driver kept the job after PRINTER_CONTROL_PURGE ' +
-          '(' + left + ' job(s) left); the purge call itself was accepted'
-      );
-    }
-
-    equal('resumeQueue() is accepted', printing.resumeQueue(testPrinter), true);
-    equal('the queue is usable again', printing.getPrinter(testPrinter).state, 'idle');
-  }
-
-  // The default is changed and restored, so the machine ends as it started.
-  const originalDefault = printing.getDefaultPrinterName();
-  const otherQueue = printers.find((printer) => printer.name !== originalDefault);
-  if (otherQueue) {
-    equal('setDefaultPrinter() is accepted', printing.setDefaultPrinter(otherQueue.name), true);
-    equal(
-      'getDefaultPrinterName() reports the new default',
-      printing.getDefaultPrinterName(),
-      otherQueue.name
-    );
-    equal('the original default is restored', printing.setDefaultPrinter(originalDefault), true);
-    equal('the default is back', printing.getDefaultPrinterName(), originalDefault);
-  } else {
-    console.log('only one queue on this machine: default destination check skipped');
-  }
-
-  assert.throws(
-    () => printing.setQueueState(testPrinter, 'NOT-AN-ACTION'),
-    /unsupported queue action "NOT-AN-ACTION"; supported actions are /i,
-    'an unknown queue action must be reported'
-  );
-  checks++;
-  console.log('  ok   unknown queue actions are reported as errors');
-
-  assert.throws(
-    () => printing.pauseQueue('node-printing-does-not-exist'),
-    /printer not found: node-printing-does-not-exist/,
-    'queue actions report an unknown queue'
-  );
-  checks++;
-  console.log('  ok   queue actions report unknown queues');
-
-  console.log('spooler test: ' + checks + ' checks passed');
+  t.skip(reason);
+  return false;
 }
 
-main().catch((error) => {
-  console.error('FAILED: ' + (error && error.stack ? error.stack : error));
-  process.exit(1);
-});
+// The spooler is probed once, before any test is registered: a machine without one
+// must produce a clean skip (or a clear failure) instead of a wall of errors.
+let spoolerError = null;
+try {
+  state.printers = printing.getPrinters();
+} catch (error) {
+  spoolerError = error;
+}
+
+if (spoolerError) {
+  if (requireSpooler) {
+    test('a usable spooler is required for this environment', () => {
+      throw spoolerError;
+    });
+  } else {
+    test('spooler test (' + process.platform + '-' + process.arch + ')', { skip: 'no usable spooler: ' + spoolerError.message }, () => {});
+  }
+} else {
+  describe('spooler test (' + process.platform + '-' + process.arch + ')', () => {
+    before(() => {
+      state.originalDefault = printing.getDefaultPrinterName();
+    });
+
+    after(() => {
+      // Restoring is best effort but unconditional: a failed assertion half way
+      // through must not leave a paused queue or a moved default behind.
+      if (state.pausedQueue) {
+        try {
+          printing.resumeQueue(state.pausedQueue);
+        } catch (error) {
+          console.error('could not resume ' + state.pausedQueue + ': ' + error.message);
+        }
+      }
+      if (state.originalDefault) {
+        try {
+          if (printing.getDefaultPrinterName() !== state.originalDefault) {
+            printing.setDefaultPrinter(state.originalDefault);
+          }
+        } catch (error) {
+          console.error('could not restore the default queue: ' + error.message);
+        }
+      }
+      for (const probe of state.probeJobs) {
+        try {
+          printing.setJob(probe.queue, probe.id, 'DELETE');
+        } catch (error) {
+          // Already gone, or the driver finished it: both are fine here.
+        }
+      }
+    });
+
+    /* -------------------------------------------------------------- */
+    /* listing                                                        */
+    /* -------------------------------------------------------------- */
+
+    describe('listing', () => {
+      test('getPrinters() returns an array', (t) => {
+        assert.ok(Array.isArray(state.printers));
+        diag(t, state.printers.length + ' queue(s) found');
+      });
+
+      test('every queue has a valid shape', () => {
+        assert.ok(state.printers.length > 0, 'this environment reported no queue at all');
+        for (const printer of state.printers) {
+          assert.equal(typeof printer.name, 'string');
+          assert.ok(printer.name.length > 0, 'every queue must have a name');
+          assert.ok(
+            ['idle', 'processing', 'stopped', 'unknown'].includes(printer.state),
+            'unexpected state for ' + printer.name + ': ' + printer.state
+          );
+          assert.ok(Array.isArray(printer.statusArray));
+          assert.equal(typeof printer.isDefault, 'boolean');
+          assert.equal(typeof printer.acceptsJobs, 'boolean');
+        }
+      });
+
+      test('getDefaultPrinterName() returns a string', () => {
+        assert.equal(typeof printing.getDefaultPrinterName(), 'string');
+      });
+
+      test('getPrinter(default) returns that queue', () => {
+        const defaultName = printing.getDefaultPrinterName();
+        if (!defaultName) {
+          return; // no default configured: nothing to compare
+        }
+        assert.equal(printing.getPrinter(defaultName).name, defaultName);
+      });
+
+      test('unknown queues are reported as errors', () => {
+        // The prefix is stable on both backends (Win32 errors are localized, so the
+        // addon writes "printer not found: <name>" itself).
+        assert.throws(
+          () => printing.getPrinter('node-printing-does-not-exist'),
+          /printer not found: node-printing-does-not-exist/
+        );
+      });
+    });
+
+    /* -------------------------------------------------------------- */
+    /* one queue in detail                                            */
+    /* -------------------------------------------------------------- */
+
+    describe('a queue in detail', () => {
+      test('getPrinter() reports the queue', (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        const printer = printing.getPrinter(testPrinter);
+        assert.equal(printer.name, testPrinter);
+        assert.equal(typeof printer.uri, 'string');
+        assert.equal(typeof printer.options, 'object');
+        // The invariant, not a fixed queue: isDefault agrees with the default lookup.
+        assert.equal(printer.isDefault, printing.getDefaultPrinterName() === testPrinter);
+      });
+
+      test('getPrinterDevMode() returns a documented configuration', (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        let devMode;
+        try {
+          devMode = printing.getPrinterDevMode(testPrinter);
+        } catch (error) {
+          // A queue whose driver exposes no DEVMODE is not a failure of the library.
+          if (requireSpooler) {
+            throw error;
+          }
+          diag(t, 'getPrinterDevMode unavailable: ' + error.message);
+          return;
+        }
+        diag(t, JSON.stringify(devMode));
+        assert.equal(typeof devMode, 'object');
+        // Every queue reports a colour mode; which one depends on its driver.
+        assert.ok(
+          ['MONOCHROME', 'COLOR'].includes(devMode.color),
+          'unexpected colour mode: ' + devMode.color
+        );
+        assert.ok(
+          ['SIMPLEX', 'VERTICAL', 'HORIZONTAL'].includes(devMode.duplex),
+          'unexpected duplex mode: ' + devMode.duplex
+        );
+      });
+
+      test('getPrinterDriverOptions() returns an object', (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        assert.equal(typeof printing.getPrinterDriverOptions(testPrinter), 'object');
+      });
+    });
+
+    /* -------------------------------------------------------------- */
+    /* printer capabilities                                           */
+    /* -------------------------------------------------------------- */
+
+    describe('printer capabilities', () => {
+      let capabilities = null;
+
+      before(() => {
+        if (testPrinter) {
+          capabilities = printing.getPrinterCapabilities(testPrinter);
+        }
+      });
+
+      test('getPrinterCapabilities() returns the documented shape', (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        diag(t, JSON.stringify(capabilities));
+        assert.equal(typeof capabilities, 'object');
+        // The shape is the contract: every field present, every list an array of
+        // strings (empty when the queue does not report that capability).
+        for (const field of ['paperSizes', 'mediaTypes', 'inputSlots', 'duplexModes', 'colorModes']) {
+          assert.ok(
+            Array.isArray(capabilities[field]),
+            field + ' must be an array'
+          );
+          assert.ok(
+            capabilities[field].every((value) => typeof value === 'string' && value.length > 0),
+            field + ' must only hold non-empty strings'
+          );
+        }
+        assert.ok(Array.isArray(capabilities.resolutions), 'resolutions must be an array');
+        assert.ok(
+          capabilities.resolutions.every(
+            (entry) => Number.isInteger(entry.x) && Number.isInteger(entry.y) && entry.x > 0
+          ),
+          'resolutions must be {x,y} pairs with positive integers'
+        );
+        assert.equal(typeof capabilities.pageRanges, 'boolean');
+        assert.equal(typeof capabilities.raw, 'object');
+        assert.notEqual(capabilities.raw, null);
+      });
+
+      test('the capabilities only use the documented vocabulary', (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        // One sided printing and grey are things every device can do.
+        assert.ok(capabilities.duplexModes.includes('SIMPLEX'));
+        assert.ok(capabilities.colorModes.includes('MONOCHROME'));
+        assert.ok(
+          capabilities.duplexModes.every((mode) =>
+            ['SIMPLEX', 'VERTICAL', 'HORIZONTAL'].includes(mode)
+          ),
+          'unexpected duplex mode in ' + JSON.stringify(capabilities.duplexModes)
+        );
+        assert.ok(
+          capabilities.colorModes.every((mode) => ['MONOCHROME', 'COLOR'].includes(mode)),
+          'unexpected colour mode in ' + JSON.stringify(capabilities.colorModes)
+        );
+        if (capabilities.mediaTypes.length > 0) {
+          diag(t, 'media types: ' + capabilities.mediaTypes.join(', '));
+        }
+        if (capabilities.inputSlots.length > 0) {
+          diag(t, 'input slots: ' + capabilities.inputSlots.join(', '));
+        }
+      });
+    });
+
+    /* -------------------------------------------------------------- */
+    /* a queue configured with a PPD                                  */
+    /* -------------------------------------------------------------- */
+
+    describe('a queue configured with a PPD', () => {
+      // The end to end script configures this queue through lpadmin: PageSize A4,
+      // Duplex long edge and cupsPrintQuality High, so every default comes from it.
+      const reason = 'no PRINTING_TEST_PPD_PRINTER set';
+
+      test('the PPD defaults are reported', (t) => {
+        if (!needs(ppdPrinter !== '', reason, t)) {
+          return;
+        }
+        const devMode = printing.getPrinterDevMode(ppdPrinter);
+        diag(t, JSON.stringify(devMode));
+        assert.equal(devMode.paperSize, 'A4');
+        assert.equal(devMode.duplex, 'VERTICAL');
+        assert.equal(devMode.color, 'MONOCHROME');
+        assert.equal(devMode.printQuality, 'HIGH');
+        assert.equal(devMode.defaultSource, 'Auto');
+        assert.equal(devMode.mediaType, 'Plain');
+        assert.equal(devMode.resolutionX, 600);
+        assert.equal(devMode.deviceName, ppdPrinter);
+      });
+
+      test('the marked PPD choices are the configured ones', (t) => {
+        if (!needs(ppdPrinter !== '', reason, t)) {
+          return;
+        }
+        const options = printing.getPrinterDriverOptions(ppdPrinter);
+        assert.ok(Object.keys(options).length > 0, 'no driver option listed');
+        assert.ok(options.PageSize && options.PageSize.A4 === true, 'PageSize A4 must be marked');
+        assert.equal(options.PageSize.Letter, false, 'PageSize Letter must not be marked');
+        assert.ok(options.Duplex && options.Duplex.DuplexNoTumble === true);
+        assert.equal(options.Duplex.None, false);
+        assert.ok(options.cupsPrintQuality && options.cupsPrintQuality.High === true);
+        assert.equal(options.cupsPrintQuality.Normal, false);
+      });
+
+      test('the PPD capabilities are read from the page description file', (t) => {
+        if (!needs(ppdPrinter !== '', reason, t)) {
+          return;
+        }
+        const capabilities = printing.getPrinterCapabilities(ppdPrinter);
+        diag(t, JSON.stringify(capabilities));
+        assert.ok(capabilities.paperSizes.includes('A4'), 'A4 must be listed');
+        assert.ok(
+          ['A5', 'LETTER', 'LEGAL'].every((size) => capabilities.paperSizes.includes(size)),
+          'the other page sizes must be listed: ' + capabilities.paperSizes.join(', ')
+        );
+        assert.ok(capabilities.duplexModes.includes('VERTICAL'));
+        assert.ok(capabilities.duplexModes.includes('HORIZONTAL'));
+        assert.ok(capabilities.inputSlots.includes('Tray 1'));
+        assert.ok(capabilities.mediaTypes.includes('Glossy'));
+        assert.ok(
+          capabilities.resolutions.some((entry) => entry.x === 600 && entry.y === 600),
+          '600dpi must be listed'
+        );
+        assert.ok(capabilities.colorModes.includes('COLOR'));
+        assert.equal(capabilities.pageRanges, true);
+        assert.ok(Array.isArray(capabilities.raw.PageSize));
+        assert.ok(capabilities.raw.PageSize.includes('A4'));
+        assert.ok(capabilities.raw.Duplex.includes('DuplexNoTumble'));
+      });
+    });
+
+    /* -------------------------------------------------------------- */
+    /* printing                                                       */
+    /* -------------------------------------------------------------- */
+
+    describe('printing', () => {
+      let jobId = 0;
+
+      test('printDirect() returns a job id', (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        jobId = printing.printDirect(payload, testPrinter, 'node-printing raw probe', 'RAW');
+        state.probeJobs.push({ queue: testPrinter, id: jobId });
+        diag(t, 'job id ' + jobId);
+        assert.ok(Number.isInteger(jobId) && jobId > 0);
+      });
+
+      test('the job shows up in getJobs() with the documented fields', async (t) => {
+        if (!needs(testPrinter !== '' && jobId > 0, 'no job was queued', t)) {
+          return;
+        }
+        const job = await waitFor('the job shows up in getJobs()', () => {
+          return printing.getJobs(testPrinter, true).find((entry) => entry.id === jobId) || false;
+        });
+
+        if (verifyJobMetadata) {
+          assert.equal(job.name, 'node-printing raw probe');
+          assert.ok(job.user.length > 0, 'the submitting user must be reported');
+        } else if (job.name === '') {
+          console.log(
+            '  note CUPS hides job-name/job-originating-user-name from non owners ' +
+              '(JobPrivateValues), so the title is empty here'
+          );
+        } else {
+          assert.equal(job.name, 'node-printing raw probe');
+        }
+        assert.equal(job.printerName, testPrinter);
+        assert.ok(job.format === 'RAW' || job.format.length > 0);
+        assert.ok(job.size >= payload.length, 'the job size must cover the payload');
+        assert.equal(typeof job.state, 'string');
+      });
+
+      test('getJob() returns the same job', (t) => {
+        if (!needs(testPrinter !== '' && jobId > 0, 'no job was queued', t)) {
+          return;
+        }
+        assert.equal(printing.getJob(testPrinter, jobId).id, jobId);
+      });
+
+      test('getJobs() without a queue lists the jobs of every queue', (t) => {
+        if (!needs(testPrinter !== '' && jobId > 0, 'no job was queued', t)) {
+          return;
+        }
+        const allJobs = printing.getJobs(true);
+        assert.ok(Array.isArray(allJobs));
+        assert.ok(allJobs.some((entry) => entry.id === jobId), 'the job must be listed');
+      });
+
+      test('unknown job ids are reported as errors', (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        assert.throws(
+          () => printing.getJob(testPrinter, 987654321),
+          /not[- ]found|no such|unknown|does not exist/i
+        );
+      });
+
+      test('the queue wrote exactly the bytes that were sent', async (t) => {
+        if (!needs(backendFile !== '', 'no PRINTING_TEST_BACKEND_FILE set', t)) {
+          return;
+        }
+        const written = await waitFor('the queue wrote the document to ' + backendFile, () => {
+          const content = readBackendFile();
+          return content.indexOf(payload) !== -1 ? content : false;
+        });
+        assert.ok(written.indexOf(payload) !== -1, 'the payload must reach the device');
+        assert.equal(countOccurrences(written, payload), 1, 'the document must be written once');
+      });
+
+      test('printFile() accepts the fixture as a job', (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        const fixture = path.join(__dirname, 'fixtures', 'hello.txt');
+        // TEXT is the natural type for a text file, but drivers are free to accept
+        // only RAW and XPS_PASS (Microsoft Print to PDF does), so the fixture is
+        // retried as RAW instead of turning a driver limit into a library failure.
+        let fileType = 'TEXT';
+        let fileJobId;
+        try {
+          fileJobId = printing.printFile(fixture, 'node-printing file probe', testPrinter, fileType);
+        } catch (error) {
+          fileType = 'RAW';
+          diag(t, 
+            'the driver refused TEXT (' + error.message.split('\n')[0] + '), using RAW'
+          );
+          fileJobId = printing.printFile(fixture, 'node-printing file probe', testPrinter, fileType);
+        }
+        state.probeJobs.push({ queue: testPrinter, id: fileJobId });
+        assert.ok(Number.isInteger(fileJobId) && fileJobId > 0, 'printFile(' + fileType + ')');
+      });
+
+      test('the file document reached the queue byte for byte', async (t) => {
+        if (!needs(backendFile !== '', 'no PRINTING_TEST_BACKEND_FILE set', t)) {
+          return;
+        }
+        const fixtureBytes = fs.readFileSync(path.join(__dirname, 'fixtures', 'hello.txt'));
+        const written = await waitFor('the file document reached the queue', () => {
+          const content = readBackendFile();
+          return content.indexOf(fixtureBytes) !== -1 ? content : false;
+        });
+        assert.ok(written.indexOf(fixtureBytes) !== -1);
+      });
+
+      test('printDirectAsync() resolves with a job id', async (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        const asyncJobId = await printing.printDirectAsync(
+          Buffer.from('async probe\n'),
+          testPrinter,
+          'node-printing async probe',
+          'RAW'
+        );
+        state.probeJobs.push({ queue: testPrinter, id: asyncJobId });
+        assert.ok(Number.isInteger(asyncJobId) && asyncJobId > 0);
+      });
+
+      test('missing files are reported as errors', (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        assert.throws(
+          () => printing.printFile('/definitely/not/a/file', 'doc', testPrinter, 'TEXT'),
+          /cannot read|no such|not[- ]found|does not exist|failed/i
+        );
+      });
+    });
+
+    /* -------------------------------------------------------------- */
+    /* per job print options                                          */
+    /* -------------------------------------------------------------- */
+
+    describe('per job print options', () => {
+      // The CUPS backend receives the resolved attributes as "key=value" pairs and
+      // the copy count as its fourth argument, so the queue output is the proof
+      // that the options travelled from the library through IPP to the device.
+      const reason = 'no PRINTING_TEST_BACKEND_FILE set, or no pageRange support';
+
+      test('the full option set reaches the queue', async (t) => {
+        const supported = printing.getSupportedPrintOptions();
+        if (
+          !needs(
+            backendFile !== '' && testPrinter !== '' && supported.includes('pageRange'),
+            reason,
+            t
+          )
+        ) {
+          return;
+        }
+        assert.ok(supported.includes('copies') && supported.includes('duplex'));
+
+        const marker = 'options-probe-' + Date.now();
+        const optionsJob = printing.printDirect(
+          Buffer.from(marker + '\n'),
+          testPrinter,
+          marker,
+          'RAW',
+          {
+            copies: 2,
+            duplex: 'HORIZONTAL',
+            paperSize: 'A5',
+            mediaType: 'Plain',
+            orientation: 'LANDSCAPE',
+            pageRange: '1-2',
+            collate: true,
+          }
+        );
+        state.probeJobs.push({ queue: testPrinter, id: optionsJob });
+        assert.ok(Number.isInteger(optionsJob) && optionsJob > 0, 'the job must be accepted');
+
+        const record = await waitFor('the queue ran with the requested attributes', () => {
+          const text = readBackendLog();
+          const at = text.indexOf('document-name-supplied=' + marker);
+          if (at === -1) {
+            return false;
+          }
+          const start = text.lastIndexOf('--- job ---', at);
+          if (start === -1) {
+            return false;
+          }
+          const next = text.indexOf('--- job ---', at + 1);
+          return text.slice(start, next === -1 ? undefined : next);
+        });
+
+        diag(t, record.split('\n').slice(0, 3).join(' | '));
+        assert.match(record, /^arg_copies=2$/m);
+        assert.match(record, /sides=two-sided-short-edge/);
+        assert.match(record, /media=A5/);
+        assert.match(record, /media-type=Plain/);
+        assert.match(record, /orientation-requested=4/);
+        assert.match(record, /page-ranges=1-2/);
+        assert.match(record, /multiple-document-handling=separate-documents-collated-copies/);
+      });
+
+      test('a job without options inherits none of them', async (t) => {
+        const supported = printing.getSupportedPrintOptions();
+        if (
+          !needs(
+            backendFile !== '' && testPrinter !== '' && supported.includes('pageRange'),
+            reason,
+            t
+          )
+        ) {
+          return;
+        }
+
+        const marker = 'options-plain-' + Date.now();
+        const plainJob = printing.printDirect(Buffer.from(marker + '\n'), testPrinter, marker, 'RAW');
+        state.probeJobs.push({ queue: testPrinter, id: plainJob });
+
+        const record = await waitFor('the plain job ran without attributes', () => {
+          const text = readBackendLog();
+          const at = text.indexOf('document-name-supplied=' + marker);
+          if (at === -1) {
+            return false;
+          }
+          const start = text.lastIndexOf('--- job ---', at);
+          return start === -1 ? false : text.slice(start, at + 80);
+        });
+
+        assert.doesNotMatch(record, /sides=/);
+        assert.match(record, /^arg_copies=1$/m);
+      });
+    });
+
+    /* -------------------------------------------------------------- */
+    /* job control                                                    */
+    /* -------------------------------------------------------------- */
+
+    describe('job control', () => {
+      const reason = 'no PRINTING_TEST_HELD_PRINTER set';
+      let heldJobId = 0;
+
+      test('a job can be queued on a disabled queue', (t) => {
+        if (!needs(heldPrinter !== '', reason, t)) {
+          return;
+        }
+        heldJobId = printing.printDirect(Buffer.from('held probe\n'), heldPrinter, 'held probe', 'RAW');
+        state.probeJobs.push({ queue: heldPrinter, id: heldJobId });
+        assert.ok(heldJobId > 0);
+      });
+
+      test('the held job is visible', (t) => {
+        if (!needs(heldPrinter !== '' && heldJobId > 0, reason, t)) {
+          return;
+        }
+        const held = printing.getJobs(heldPrinter, true).find((entry) => entry.id === heldJobId);
+        assert.notEqual(held, undefined, 'the job must be listed');
+        diag(t, 'held job state: ' + held.state);
+      });
+
+      test('setJob() accepts HOLD, RELEASE and CANCEL', (t) => {
+        if (!needs(heldPrinter !== '' && heldJobId > 0, reason, t)) {
+          return;
+        }
+        assert.equal(printing.setJob(heldPrinter, heldJobId, 'HOLD'), true);
+        assert.equal(printing.setJob(heldPrinter, heldJobId, 'RELEASE'), true);
+        assert.equal(printing.cancelJob(heldPrinter, heldJobId), true);
+      });
+
+      test('the cancelled job is no longer active', async (t) => {
+        if (!needs(heldPrinter !== '' && heldJobId > 0, reason, t)) {
+          return;
+        }
+        await waitFor('the cancelled job is no longer active', () => {
+          return printing.getJobs(heldPrinter, false).find((entry) => entry.id === heldJobId) === undefined;
+        });
+      });
+
+      test('unknown job commands are reported as errors', (t) => {
+        if (!needs(heldPrinter !== '' && heldJobId > 0, reason, t)) {
+          return;
+        }
+        assert.throws(
+          () => printing.setJob(heldPrinter, heldJobId, 'NOT-A-COMMAND'),
+          /unsupported job command "NOT-A-COMMAND"; supported commands are /i
+        );
+      });
+    });
+
+    /* -------------------------------------------------------------- */
+    /* watching jobs                                                  */
+    /* -------------------------------------------------------------- */
+
+    describe('watching jobs', () => {
+      // A watch can only report a job that stays in the listing between two polls,
+      // so this block runs against a paused queue: the job is queued and held there
+      // instead of being rendered before the first poll. Pausing is an
+      // administrative operation, and the same permission refusal that skips the
+      // administration block below skips this one too.
+      let canWatch = true;
+      let watchReason = '';
+      const events = [];
+      let handle = null;
+      let watchJobId = 0;
+
+      before(() => {
+        if (!testPrinter) {
+          canWatch = false;
+          watchReason = 'no PRINTING_TEST_PRINTER set';
+          return;
+        }
+        try {
+          printing.pauseQueue(testPrinter);
+          state.pausedQueue = testPrinter;
+        } catch (error) {
+          if (!/cannot administer|queue administration requires/.test(error.message)) {
+            throw error;
+          }
+          canWatch = false;
+          watchReason = 'cannot pause the queue: ' + error.message;
+        }
+      });
+
+      after(() => {
+        if (handle) {
+          handle.stop();
+        }
+        if (state.pausedQueue === testPrinter) {
+          try {
+            printing.resumeQueue(testPrinter);
+            state.pausedQueue = '';
+          } catch (error) {
+            // The top level after() reports it.
+          }
+        }
+      });
+
+      test('watchJobs() returns a handle with a stop() method', (t) => {
+        if (!needs(canWatch, watchReason, t)) {
+          return;
+        }
+        handle = printing.watchJobs(testPrinter, (event) => events.push(event), {
+          intervalMs: 100,
+        });
+        assert.equal(typeof handle.stop, 'function');
+      });
+
+      test('a job queued while watching is reported as added', async (t) => {
+        if (!needs(canWatch, watchReason, t)) {
+          return;
+        }
+        watchJobId = printing.printDirect(
+          Buffer.from('watch probe\n'),
+          testPrinter,
+          'node-printing watch probe',
+          'RAW'
+        );
+        state.probeJobs.push({ queue: testPrinter, id: watchJobId });
+        assert.ok(Number.isInteger(watchJobId) && watchJobId > 0);
+
+        const added = await waitFor(
+          'the watch reports the new job as added',
+          () => events.find((event) => event.type === 'added' && event.job.id === watchJobId) || false,
+          8000
+        );
+        assert.equal(added.job.printerName, testPrinter);
+        assert.equal(added.previous, null, 'an added job carries no previous snapshot');
+      });
+
+      test('cancelling the job is reported as removed or as a terminal state', async (t) => {
+        if (!needs(canWatch && watchJobId > 0, watchReason || 'no job was queued', t)) {
+          return;
+        }
+        // Winspool reports the cancellation by dropping the job from the listing,
+        // while a queue that keeps its history may report a terminal state first:
+        // both are accepted. The watcher polls with includeCompleted=false, so its
+        // own listing decides — CUPS keeps cancelled jobs in the history for ever,
+        // which is why asking getJobs(name, true) here would never agree.
+        printing.cancelJob(testPrinter, watchJobId);
+        const gone = await waitFor(
+          'the watch reports the cancelled job',
+          () =>
+            events.find(
+              (entry) =>
+                entry.job.id === watchJobId &&
+                (entry.type === 'removed' ||
+                  (entry.type === 'changed' &&
+                    ['canceled', 'aborted', 'completed'].includes(entry.job.state)))
+            ) || false,
+          8000
+        );
+        if (gone.type === 'removed') {
+          assert.equal(gone.previous.id, watchJobId);
+        } else {
+          assert.notEqual(gone.previous, null, 'a state change carries the previous snapshot');
+        }
+      });
+
+      test('the watch reported no error events, and stopping twice is safe', (t) => {
+        if (!needs(canWatch && handle !== null, watchReason || 'no watch was started', t)) {
+          return;
+        }
+        handle.stop();
+        handle.stop();
+        assert.ok(
+          events.every((event) => event.type !== 'error'),
+          'unexpected error events: ' + JSON.stringify(events.filter((e) => e.type === 'error'))
+        );
+      });
+    });
+
+    /* -------------------------------------------------------------- */
+    /* queue administration                                           */
+    /* -------------------------------------------------------------- */
+
+    describe('queue administration', () => {
+      // Pausing a queue is an administrative operation: on Windows some queues deny
+      // it to non administrators (Microsoft Print to PDF does, even through WMI), so
+      // a permission refusal is reported as skipped instead of failing the suite.
+      let canAdminister = testPrinter !== '';
+      let adminReason = testPrinter === '' ? 'no PRINTING_TEST_PRINTER set' : '';
+      let stalledId = 0;
+
+      test('getSupportedQueueActions() lists PAUSE, RESUME and PURGE', () => {
+        const actions = printing.getSupportedQueueActions();
+        for (const action of ['PAUSE', 'RESUME', 'PURGE']) {
+          assert.ok(actions.includes(action), action + ' must be supported');
+        }
+      });
+
+      test('pauseQueue() stops the queue', (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        try {
+          assert.equal(printing.pauseQueue(testPrinter), true);
+          state.pausedQueue = testPrinter;
+        } catch (error) {
+          // Match the parts the addon writes itself ("cannot administer ..." on
+          // Windows, "queue administration requires an authenticated CUPS
+          // administrator" on CUPS), never the localized spooler text.
+          if (!/cannot administer|queue administration requires/.test(error.message)) {
+            throw error;
+          }
+          canAdminister = false;
+          adminReason = error.message;
+          t.skip(error.message);
+          return;
+        }
+        assert.equal(printing.getPrinter(testPrinter).state, 'stopped');
+        // Pausing stops the device, not the acceptance of jobs: on Windows the
+        // spooler also flips acceptsJobs, on CUPS that is a separate "Accept-Jobs"
+        // setting, so the value is only reported here.
+        diag(t, 'acceptsJobs while paused: ' + printing.getPrinter(testPrinter).acceptsJobs);
+      });
+
+      test('a job queued on a paused queue stays there', (t) => {
+        if (!needs(canAdminister && state.pausedQueue === testPrinter, adminReason || 'the queue is not paused', t)) {
+          return;
+        }
+        stalledId = printing.printDirect(Buffer.from('stalled probe\n'), testPrinter, 'stalled probe', 'RAW');
+        state.probeJobs.push({ queue: testPrinter, id: stalledId });
+        assert.ok(
+          printing.getJobs(testPrinter, true).some((entry) => entry.id === stalledId),
+          'the job must be listed on the paused queue'
+        );
+      });
+
+      test('purgeQueue() deletes the queued job', async (t) => {
+        if (!needs(canAdminister && stalledId > 0, adminReason || 'no job was queued', t)) {
+          return;
+        }
+        assert.equal(printing.purgeQueue(testPrinter), true);
+
+        // Winspool documents PRINTER_CONTROL_PURGE as deleting every queued job, but
+        // some drivers keep the document they are already rendering (Microsoft Print
+        // to PDF on the CI runner does), so there the outcome is reported instead of
+        // asserted; CUPS has to remove it.
+        try {
+          await waitFor(
+            'the job queued while paused is gone after purge',
+            () => printing.getJobs(testPrinter, true).some((entry) => entry.id === stalledId) === false,
+            8000
+          );
+        } catch (error) {
+          if (process.platform !== 'win32') {
+            throw error;
+          }
+          diag(t, 
+            'this driver kept the job after PRINTER_CONTROL_PURGE (' +
+              printing.getJobs(testPrinter, true).length +
+              ' job(s) left); the purge call itself was accepted'
+          );
+        }
+      });
+
+      test('resumeQueue() makes the queue usable again', (t) => {
+        if (!needs(canAdminister, adminReason, t)) {
+          return;
+        }
+        assert.equal(printing.resumeQueue(testPrinter), true);
+        state.pausedQueue = '';
+        assert.equal(printing.getPrinter(testPrinter).state, 'idle');
+      });
+
+      test('unknown queue actions are reported as errors', (t) => {
+        if (!needs(testPrinter !== '', 'no PRINTING_TEST_PRINTER set', t)) {
+          return;
+        }
+        assert.throws(
+          () => printing.setQueueState(testPrinter, 'NOT-AN-ACTION'),
+          /unsupported queue action "NOT-AN-ACTION"; supported actions are /i
+        );
+      });
+
+      test('queue actions report unknown queues', () => {
+        assert.throws(
+          () => printing.pauseQueue('node-printing-does-not-exist'),
+          /printer not found: node-printing-does-not-exist/
+        );
+      });
+    });
+
+    /* -------------------------------------------------------------- */
+    /* default destination                                            */
+    /* -------------------------------------------------------------- */
+
+    describe('the default destination', () => {
+      test('setDefaultPrinter() moves the default and the old one can be restored', (t) => {
+        const other = state.printers.find((printer) => printer.name !== state.originalDefault);
+        if (!needs(other !== undefined, 'only one queue on this machine', t)) {
+          return;
+        }
+        const original = state.originalDefault;
+
+        try {
+          assert.equal(printing.setDefaultPrinter(other.name), true);
+          assert.equal(printing.getDefaultPrinterName(), other.name);
+        } finally {
+          // Put it back even if the assertion above failed: the after() hook of the
+          // suite does the same, this just keeps the window short.
+          if (original) {
+            printing.setDefaultPrinter(original);
+          }
+        }
+        assert.equal(printing.getDefaultPrinterName(), original);
+      });
+    });
+  });
+}

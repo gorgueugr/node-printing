@@ -124,7 +124,7 @@ if [ "${SKIP_TESTS:-0}" = "1" ]; then
 fi
 
 echo "### 4/7 smoke test (no printer required)"
-node test/smoke.cjs
+node --test --test-reporter=spec test/smoke.cjs
 
 echo "### 5/7 spooler test against the real queues"
 PRINTING_REQUIRE_SPOOLER=1 \
@@ -133,7 +133,7 @@ PRINTING_TEST_HELD_PRINTER="$QUEUE_HELD" \
 PRINTING_TEST_PPD_PRINTER="$QUEUE_PPD" \
 PRINTING_TEST_VERIFY_JOB_METADATA=1 \
 PRINTING_TEST_BACKEND_FILE="$OUT_ACTIVE" \
-node test/spooler.cjs
+node --test --test-reporter=spec test/spooler.cjs
 
 echo "### 6/7 what the queues wrote to disk"
 ls -l "$OUT_ACTIVE" "$OUT_HELD" 2>&1 || true

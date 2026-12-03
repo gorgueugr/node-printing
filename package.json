@@ -1,6 +1,6 @@
 {
   "name": "node-printing",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "Manage printers and print jobs from Node.js: list queues, inspect and control jobs, print raw data, files and documents. Windows (Winspool) and Linux/macOS (CUPS).",
   "type": "module",
   "main": "index.cjs",
@@ -34,9 +34,9 @@
     "rebuild": "node-gyp rebuild",
     "install": "node lib/install.cjs",
     "prebuilds": "prebuildify --napi --strip --name nodeprinting",
-    "test": "node test/smoke.cjs && node test/spooler.cjs",
-    "test:smoke": "node test/smoke.cjs",
-    "test:spooler": "node test/spooler.cjs",
+    "test": "node --test test/smoke.cjs test/spooler.cjs",
+    "test:smoke": "node --test test/smoke.cjs",
+    "test:spooler": "node --test test/spooler.cjs",
     "test:e2e": "bash test/docker/e2e-cups.sh",
     "prepublishOnly": "npm test",
     "example": "node examples/list-printers.cjs"

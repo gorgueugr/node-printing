@@ -585,6 +585,23 @@ npm run test:spooler  # exercises the real queues of this machine
 npm run test:e2e      # Linux: compiles and prints against a real CUPS in Docker
 ```
 
+Both suites run on [`node:test`](https://nodejs.org/api/test.html), so they need
+no test framework and no extra dependency:
+
+- every check is a named test: a failure points at the check, not at a line of a
+  script, and the rest of the suite still runs,
+- the exit code comes from the runner, and the summary reports how many passed,
+  failed and were skipped,
+- tests that need a printer, a PPD queue or the permission to administer a queue
+  report themselves as **skipped** with the reason, instead of failing or aborting
+  the file,
+- the spooler suite restores the machine in an `after` hook (queue resumed,
+  default queue back, probe jobs deleted) even when an assertion fails halfway.
+
+The runner output adapts to the terminal: readable `spec` output when you run it
+by hand, TAP when it is not a TTY. `node --test --test-reporter=spec` forces the
+readable one in CI logs.
+
 - `test/smoke.cjs` needs **no** printer: it verifies that the addon loads, that
   both module systems expose the API and that bad arguments are rejected.
 - `test/spooler.cjs` uses the queues of the machine, and can print for real:
@@ -594,7 +611,7 @@ npm run test:e2e      # Linux: compiles and prints against a real CUPS in Docker
   PRINTING_TEST_PRINTER=my-queue \
   PRINTING_TEST_HELD_PRINTER=my-disabled-queue \
   PRINTING_TEST_BACKEND_FILE=/tmp/queue-output.prn \
-  node test/spooler.cjs
+  npm run test:spooler
   ```
 
   With `PRINTING_TEST_BACKEND_FILE` the test checks that the bytes written by the
