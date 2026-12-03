@@ -1,4 +1,8 @@
-# node_modules and the compiled addon are never committed
+# node_modules and the compiled addon are never committed. `*.node` also keeps
+# prebuilds/ out of git: they are large, each one is built by CI on its own
+# platform, and they reach users inside the npm tarball instead. package.json
+# "files" lists prebuilds/, which is enough for `npm pack`: git's ignore rules
+# do not remove an allowlisted path from the tarball.
 node_modules/
 build/
 *.node
