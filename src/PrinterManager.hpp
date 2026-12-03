@@ -1,6 +1,7 @@
 #ifndef PRINTER_MANAGER_HPP
 #define PRINTER_MANAGER_HPP
 
+#include <cctype>
 #include <map>
 #include <string>
 #include <vector>
@@ -125,6 +126,32 @@ struct PrinterDevMode
     int resolutionY = 0;       // dpi, 0 when unknown
 };
 
+/**
+ * Per job overrides of the queue configuration.
+ *
+ * The vocabulary is deliberately the same one PrinterDevMode uses, so a caller
+ * can read getPrinterDevMode(), change a field and pass it back. An empty
+ * string means "keep the queue default", which is why an all-default
+ * PrintOptions produces exactly the behaviour of the 2.0 API.
+ */
+struct PrintOptions
+{
+    int copies = 0;           // 0 = queue default
+    std::string duplex;       // "" | SIMPLEX | VERTICAL (long edge) | HORIZONTAL (short edge)
+    std::string paperSize;    // "" | A4 | LETTER | ... (see getPrinterDevMode)
+    std::string mediaType;    // "" | Plain | Glossy | ...
+    std::string orientation;  // "" | PORTRAIT | LANDSCAPE
+    std::string pageRange;    // "" | "1-3,7" (CUPS only: no Winspool equivalent)
+    int collate = -1;         // -1 = queue default
+
+    /** True when the caller asked for anything at all. */
+    bool empty() const
+    {
+        return copies <= 0 && duplex.empty() && paperSize.empty() && mediaType.empty() &&
+               orientation.empty() && pageRange.empty() && collate < 0;
+    }
+};
+
 /* ------------------------------------------------------------------ */
 /* shared header-only helpers                                         */
 /* ------------------------------------------------------------------ */
@@ -143,16 +170,103 @@ inline std::string toUpperAscii(const std::string &value)
     return result;
 }
 
+/** Trim ASCII whitespace: "  resume " -> "resume". Uses isspace, so the
+ *  whitespace set is not spelled out as escapes in the source. */
+inline std::string trimAscii(const std::string &value)
+{
+    size_t begin = 0;
+    size_t end = value.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(value[begin])) != 0)
+    {
+        ++begin;
+    }
+    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1])) != 0)
+    {
+        --end;
+    }
+    return value.substr(begin, end - begin);
+}
+
 /** Trim ASCII whitespace and upper case: "  resume " -> "RESUME". */
 inline std::string normaliseJobCommand(const std::string &value)
 {
-    size_t begin = value.find_first_not_of(" \t\r\n");
-    if (begin == std::string::npos)
+    return toUpperAscii(trimAscii(value));
+}
+
+/**
+ * Validates and normalises per job print options, once for both backends.
+ *
+ * Returns an empty string when the options are usable, or a message naming the
+ * offending field. The accepted values are the ones getPrinterDevMode() reports,
+ * plus the usual aliases (ONE-SIDED, LONG-EDGE, SHORT-EDGE), so a value read
+ * from the queue can always be passed straight back.
+ */
+inline std::string normalisePrintOptions(PrintOptions &options)
+{
+    if (options.copies < 0)
     {
-        return std::string();
+        return "copies must be a positive number";
     }
-    size_t end = value.find_last_not_of(" \t\r\n");
-    return toUpperAscii(value.substr(begin, end - begin + 1));
+    if (options.copies > 9999)
+    {
+        return "copies must not be greater than 9999";
+    }
+
+    if (!options.duplex.empty())
+    {
+        std::string duplex = normaliseJobCommand(options.duplex);
+        if (duplex == "ONE-SIDED" || duplex == "SINGLE-SIDED")
+        {
+            duplex = "SIMPLEX";
+        }
+        else if (duplex == "LONG-EDGE" || duplex == "DUPLEX")
+        {
+            duplex = "VERTICAL";
+        }
+        else if (duplex == "SHORT-EDGE")
+        {
+            duplex = "HORIZONTAL";
+        }
+        if (duplex != "SIMPLEX" && duplex != "VERTICAL" && duplex != "HORIZONTAL")
+        {
+            return "unsupported duplex \"" + options.duplex +
+                   "\"; accepted values are SIMPLEX, VERTICAL, HORIZONTAL";
+        }
+        options.duplex = duplex;
+    }
+
+    if (!options.orientation.empty())
+    {
+        std::string orientation = normaliseJobCommand(options.orientation);
+        if (orientation != "PORTRAIT" && orientation != "LANDSCAPE")
+        {
+            return "unsupported orientation \"" + options.orientation +
+                   "\"; accepted values are PORTRAIT, LANDSCAPE";
+        }
+        options.orientation = orientation;
+    }
+
+    options.paperSize = trimAscii(options.paperSize);
+    options.mediaType = trimAscii(options.mediaType);
+
+    if (!options.pageRange.empty())
+    {
+        std::string range = trimAscii(options.pageRange);
+        bool valid = !range.empty();
+        for (size_t i = 0; i < range.size() && valid; ++i)
+        {
+            const char c = range[i];
+            valid = (c >= '0' && c <= '9') || c == '-' || c == ',' || c == ' ';
+        }
+        if (!valid)
+        {
+            return "invalid pageRange \"" + options.pageRange +
+                   "\"; use page numbers and ranges, e.g. \"1-3,7\"";
+        }
+        options.pageRange = range;
+    }
+
+    return std::string();
 }
 
 /** Canonical job commands; implementations support a documented subset. */
@@ -240,21 +354,25 @@ public:
     virtual std::string setJob(const PrinterName &name, int jobId,
                                const std::string &command, bool &done) = 0;
 
-    /** Send a buffer/text to a queue; returns the spooler job id. */
+    /** Send a buffer/text to a queue; returns the spooler job id.
+     *  `options` overrides the queue configuration for this job only. */
     virtual std::string printDirect(const PrinterName &name, const std::string &docName,
                                     const std::string &type, const std::string &data,
-                                    int &jobId) = 0;
+                                    const PrintOptions &options, int &jobId) = 0;
 
     /** Send a file to a queue; returns the spooler job id. */
     virtual std::string printFile(const PrinterName &name, const std::string &docName,
                                   const std::string &type, const std::string &filename,
-                                  int &jobId) = 0;
+                                  const PrintOptions &options, int &jobId) = 0;
 
     /** Data types accepted by printDirect/printFile on this platform. */
     virtual std::vector<std::string> getSupportedPrintFormats() = 0;
 
     /** Job commands accepted by setJob on this platform. */
     virtual std::vector<std::string> getSupportedJobCommands() = 0;
+
+    /** Print options honoured by printDirect/printFile on this platform. */
+    virtual std::vector<std::string> getSupportedPrintOptions() = 0;
 };
 
 /** Factory implemented by each platform file. Caller owns the pointer. */

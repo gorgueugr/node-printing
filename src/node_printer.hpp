@@ -47,4 +47,7 @@ Napi::Value GetSupportedPrintFormats(const Napi::CallbackInfo &info);
 /** Job commands accepted by setJob on this platform. */
 Napi::Value GetSupportedJobCommands(const Napi::CallbackInfo &info);
 
+/** Print options honoured by printDirect/printFile on this platform. */
+Napi::Value GetSupportedPrintOptions(const Napi::CallbackInfo &info);
+
 #endif // NODE_PRINTER_HPP

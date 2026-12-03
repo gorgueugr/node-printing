@@ -137,6 +137,33 @@ export interface PrinterDevMode {
  */
 export type PrinterDriverOptions = Record<string, Record<string, boolean>>;
 
+/**
+ * Per job overrides of the queue configuration.
+ *
+ * The vocabulary is the one `PrinterDevMode` reports, so a value read from the
+ * queue can be passed straight back. Anything left out keeps the queue default.
+ *
+ * Platform notes:
+ * - `pageRange` exists only on CUPS; Windows has no page range at spooler level
+ *   and refuses it with an error instead of silently printing every page.
+ * - On Windows a `RAW` document ignores the DEVMODE (Microsoft documents this),
+ *   so `duplex`, `paperSize`, `mediaType`, `orientation` and `collate` are
+ *   refused for RAW; `copies` is honoured by sending the stream that many times.
+ *   Driver rendered types (`PDF`, `TEXT`, `XPS_PASS`) accept every option.
+ */
+export interface PrintOptions {
+  /** Number of copies, 1 - 9999. Omit for the queue default. */
+  copies?: number;
+  duplex?: 'SIMPLEX' | 'VERTICAL' | 'HORIZONTAL' | 'ONE-SIDED' | 'LONG-EDGE' | 'SHORT-EDGE';
+  /** Paper name as reported by `PrinterDevMode.paperSize`, e.g. "A4". */
+  paperSize?: string;
+  mediaType?: string;
+  orientation?: 'PORTRAIT' | 'LANDSCAPE';
+  /** CUPS only: pages and ranges, e.g. "1-3,7". */
+  pageRange?: string;
+  collate?: boolean;
+}
+
 /** Every print queue of the system. */
 export function getPrinters(): PrinterInfo[];
 
@@ -176,12 +203,19 @@ export function getSupportedJobCommands(): string[];
 /** Data types accepted by the print functions on this platform. */
 export function getSupportedPrintFormats(): string[];
 
-/** Sends a string or a Buffer to a queue and waits for the spooler. */
+/** Print options honoured by the print functions on this platform. */
+export function getSupportedPrintOptions(): string[];
+
+/**
+ * Sends a string or a Buffer to a queue and waits for the spooler.
+ * `options` overrides the queue configuration for this job only.
+ */
 export function printDirect(
   data: string | Buffer | Uint8Array,
   printerName: string,
   docName?: string,
-  type?: PrintFormat
+  type?: PrintFormat,
+  options?: PrintOptions
 ): number;
 
 /** Same as printDirect but asynchronous: resolves with the spooler job id. */
@@ -189,7 +223,8 @@ export function printDirectAsync(
   data: string | Buffer | Uint8Array,
   printerName: string,
   docName?: string,
-  type?: PrintFormat
+  type?: PrintFormat,
+  options?: PrintOptions
 ): Promise<number>;
 
 /** Sends a file to a queue. */
@@ -197,7 +232,8 @@ export function printFile(
   filename: string,
   docName: string,
   printerName: string,
-  type: PrintFormat
+  type: PrintFormat,
+  options?: PrintOptions
 ): number;
 
 /** Same as printFile but asynchronous: resolves with the spooler job id. */
@@ -205,7 +241,8 @@ export function printFileAsync(
   filename: string,
   docName: string,
   printerName: string,
-  type: PrintFormat
+  type: PrintFormat,
+  options?: PrintOptions
 ): Promise<number>;
 
 declare const printing: {
@@ -221,6 +258,7 @@ declare const printing: {
   cancelJob: typeof cancelJob;
   getSupportedJobCommands: typeof getSupportedJobCommands;
   getSupportedPrintFormats: typeof getSupportedPrintFormats;
+  getSupportedPrintOptions: typeof getSupportedPrintOptions;
   printDirect: typeof printDirect;
   printDirectAsync: typeof printDirectAsync;
   printFile: typeof printFile;

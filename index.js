@@ -19,6 +19,7 @@ export const setJob = api.setJob;
 export const cancelJob = api.cancelJob;
 export const getSupportedJobCommands = api.getSupportedJobCommands;
 export const getSupportedPrintFormats = api.getSupportedPrintFormats;
+export const getSupportedPrintOptions = api.getSupportedPrintOptions;
 export const printDirect = api.printDirect;
 export const printDirectAsync = api.printDirectAsync;
 export const printFile = api.printFile;
