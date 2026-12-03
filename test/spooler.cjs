@@ -184,8 +184,12 @@ if (spoolerError) {
         diag(t, state.printers.length + ' queue(s) found');
       });
 
-      test('every queue has a valid shape', () => {
-        assert.ok(state.printers.length > 0, 'this environment reported no queue at all');
+      test('every queue has a valid shape', (t) => {
+        // A machine with no configured queue is not an error (the README says so),
+        // and the macOS runner has CUPS running with an empty queue list.
+        if (!needs(state.printers.length > 0, 'this machine has no configured queue', t)) {
+          return;
+        }
         for (const printer of state.printers) {
           assert.equal(typeof printer.name, 'string');
           assert.ok(printer.name.length > 0, 'every queue must have a name');
@@ -201,6 +205,17 @@ if (spoolerError) {
 
       test('getDefaultPrinterName() returns a string', () => {
         assert.equal(typeof printing.getDefaultPrinterName(), 'string');
+      });
+
+      test('a machine with no configured queue is not an error', (t) => {
+        // The documented contract: no queue means an empty list, and no default
+        // queue means "" (or null from getDefaultPrinter()), never a throw.
+        if (!needs(state.printers.length === 0, 'this machine has a configured queue', t)) {
+          return;
+        }
+        assert.deepEqual(state.printers, []);
+        assert.equal(printing.getDefaultPrinterName(), '');
+        assert.equal(printing.getDefaultPrinter(), null);
       });
 
       test('getPrinter(default) returns that queue', () => {
