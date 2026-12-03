@@ -50,4 +50,13 @@ Napi::Value GetSupportedJobCommands(const Napi::CallbackInfo &info);
 /** Print options honoured by printDirect/printFile on this platform. */
 Napi::Value GetSupportedPrintOptions(const Napi::CallbackInfo &info);
 
+/** Queue actions accepted by setQueueState on this platform. */
+Napi::Value GetSupportedQueueActions(const Napi::CallbackInfo &info);
+
+/** Pause, resume or purge a queue. */
+Napi::Value SetQueueState(const Napi::CallbackInfo &info);
+
+/** Make a queue the default destination. */
+Napi::Value SetDefaultPrinter(const Napi::CallbackInfo &info);
+
 #endif // NODE_PRINTER_HPP

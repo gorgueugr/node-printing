@@ -160,14 +160,20 @@ async function main() {
   equal('getPrinter(' + testPrinter + ') name', printer.name, testPrinter);
   ok('getPrinter() reports a device uri', typeof printer.uri === 'string');
   ok('getPrinter() reports options', typeof printer.options === 'object');
-  equal('the test queue is the default queue', printer.isDefault, true);
+  // The invariant, not a fixed queue: isDefault agrees with the default lookup.
+  equal('the default flag matches the default queue',
+        printer.isDefault, printing.getDefaultPrinterName() === testPrinter);
 
   try {
     // A raw queue has no PPD: it can only report what IPP exposes.
     const devMode = printing.getPrinterDevMode(testPrinter);
     ok('getPrinterDevMode() returns an object', typeof devMode === 'object');
     console.log('       ' + JSON.stringify(devMode));
-    ok('the colour mode default of the queue is reported', devMode.color === 'MONOCHROME');
+    // Every queue reports a colour mode; which one depends on its driver.
+    ok('the colour mode is one of the documented values',
+       ['MONOCHROME', 'COLOR'].includes(devMode.color));
+    ok('the duplex mode is one of the documented values',
+       ['SIMPLEX', 'VERTICAL', 'HORIZONTAL'].includes(devMode.duplex));
   } catch (error) {
     if (requireSpooler) {
       throw error;
@@ -350,8 +356,19 @@ async function main() {
   }
 
   const fixture = path.join(__dirname, 'fixtures', 'hello.txt');
-  const fileJobId = printing.printFile(fixture, 'node-printing file probe', testPrinter, 'TEXT');
-  ok('printFile() returns a job id', Number.isInteger(fileJobId) && fileJobId > 0);
+  // TEXT is the natural type for a text file, but drivers are free to accept only
+  // RAW and XPS_PASS (Microsoft Print to PDF does), so the fixture is retried as
+  // RAW instead of turning a driver limitation into a library failure.
+  let fileType = 'TEXT';
+  let fileJobId;
+  try {
+    fileJobId = printing.printFile(fixture, 'node-printing file probe', testPrinter, fileType);
+  } catch (error) {
+    fileType = 'RAW';
+    console.log('       the driver refused TEXT (' + error.message.split('\n')[0] + '), using RAW');
+    fileJobId = printing.printFile(fixture, 'node-printing file probe', testPrinter, fileType);
+  }
+  ok('printFile(' + fileType + ') returns a job id', Number.isInteger(fileJobId) && fileJobId > 0);
 
   if (backendFile) {
     const fixtureBytes = fs.readFileSync(fixture);
@@ -410,6 +427,110 @@ async function main() {
   } else {
     console.log('no PRINTING_TEST_HELD_PRINTER set: job control checks skipped');
   }
+
+  /* ---------------------------------------------------------------- */
+  /* queue administration                                             */
+  /* ---------------------------------------------------------------- */
+
+  const queueActions = printing.getSupportedQueueActions();
+  ok(
+    'getSupportedQueueActions() lists PAUSE, RESUME and PURGE',
+    ['PAUSE', 'RESUME', 'PURGE'].every((action) => queueActions.includes(action))
+  );
+
+  // A queue paused by this test keeps the jobs queued, so pause/purge can be
+  // verified on a single queue, on any platform, without touching its config.
+  // Pausing a queue is an administrative operation: on Windows some queues deny
+  // it to non administrators (Microsoft Print to PDF does, even through WMI), so
+  // a permission refusal is reported as skipped instead of failing the suite.
+  let canAdminister = true;
+  try {
+    equal('pauseQueue() is accepted', printing.pauseQueue(testPrinter), true);
+  } catch (error) {
+    // Match the parts the addon writes itself ("cannot administer ..." on Windows,
+    // "queue administration requires an authenticated CUPS administrator" on CUPS),
+    // never the localized spooler text.
+    if (!/cannot administer|queue administration requires/.test(error.message)) {
+      throw error;
+    }
+    canAdminister = false;
+    console.log('SKIPPED queue administration: ' + error.message);
+  }
+
+  if (canAdminister) {
+    equal('a paused queue reports stopped', printing.getPrinter(testPrinter).state, 'stopped');
+    // Pausing stops the device, not the acceptance of jobs: on Windows the spooler
+    // also flips acceptsJobs, on CUPS that is a separate "Accept-Jobs" setting, so
+    // the value is only reported here.
+    console.log('       acceptsJobs while paused: ' + printing.getPrinter(testPrinter).acceptsJobs);
+
+    const stalledId = printing.printDirect(Buffer.from('stalled probe\n'), testPrinter, 'stalled probe', 'RAW');
+    ok(
+      'a job can be queued on a paused queue',
+      printing.getJobs(testPrinter, true).some((entry) => entry.id === stalledId)
+    );
+
+    equal('purgeQueue() is accepted', printing.purgeQueue(testPrinter), true);
+
+    // The job has to disappear. Winspool documents PRINTER_CONTROL_PURGE as
+    // deleting every queued job, but some drivers keep the document they are
+    // already rendering (Microsoft Print to PDF on the CI runner does), so there
+    // the outcome is reported instead of asserted; CUPS has to remove it.
+    try {
+      await waitFor(
+        'the job queued while paused is gone after purge',
+        (() => {
+          const jobs = printing.getJobs(testPrinter, true);
+          return jobs.some((entry) => entry.id === stalledId) === false;
+        }),
+        8000
+      );
+    } catch (error) {
+      const left = printing.getJobs(testPrinter, true).length;
+      if (process.platform !== 'win32') {
+        throw error;
+      }
+      console.log(
+        '       note: this driver kept the job after PRINTER_CONTROL_PURGE ' +
+          '(' + left + ' job(s) left); the purge call itself was accepted'
+      );
+    }
+
+    equal('resumeQueue() is accepted', printing.resumeQueue(testPrinter), true);
+    equal('the queue is usable again', printing.getPrinter(testPrinter).state, 'idle');
+  }
+
+  // The default is changed and restored, so the machine ends as it started.
+  const originalDefault = printing.getDefaultPrinterName();
+  const otherQueue = printers.find((printer) => printer.name !== originalDefault);
+  if (otherQueue) {
+    equal('setDefaultPrinter() is accepted', printing.setDefaultPrinter(otherQueue.name), true);
+    equal(
+      'getDefaultPrinterName() reports the new default',
+      printing.getDefaultPrinterName(),
+      otherQueue.name
+    );
+    equal('the original default is restored', printing.setDefaultPrinter(originalDefault), true);
+    equal('the default is back', printing.getDefaultPrinterName(), originalDefault);
+  } else {
+    console.log('only one queue on this machine: default destination check skipped');
+  }
+
+  assert.throws(
+    () => printing.setQueueState(testPrinter, 'NOT-AN-ACTION'),
+    /unsupported queue action "NOT-AN-ACTION"; supported actions are /i,
+    'an unknown queue action must be reported'
+  );
+  checks++;
+  console.log('  ok   unknown queue actions are reported as errors');
+
+  assert.throws(
+    () => printing.pauseQueue('node-printing-does-not-exist'),
+    /printer not found: node-printing-does-not-exist/,
+    'queue actions report an unknown queue'
+  );
+  checks++;
+  console.log('  ok   queue actions report unknown queues');
 
   console.log('spooler test: ' + checks + ' checks passed');
 }

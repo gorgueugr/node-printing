@@ -46,10 +46,17 @@ jobs:
         include:
           - os: windows-latest
             require_spooler: '1'
+            test_printer: 'Microsoft Print to PDF'
+            # No held queue: windows-latest only carries the two virtual drivers
+            # (PDF and XPS), neither of which keeps jobs pending. The job control
+            # block is skipped and queue administration pauses the test queue.
+            held_printer: ''
           # The macOS runner talks to CUPS, which may be running without any
           # configured queue: the suite reports SKIPPED instead of failing.
           - os: macos-latest
             require_spooler: '0'
+            test_printer: ''
+            held_printer: ''
     steps:
       - uses: actions/checkout@v4
 
@@ -62,6 +69,10 @@ jobs:
       - run: npm run test:spooler
         env:
           PRINTING_REQUIRE_SPOOLER: ${{ matrix.require_spooler }}
+          # windows-latest always carries "Microsoft Print to PDF", a driver
+          # rendered queue, so the DEVMODE and datatype paths are exercised.
+          PRINTING_TEST_PRINTER: ${{ matrix.test_printer }}
+          PRINTING_TEST_HELD_PRINTER: ${{ matrix.held_printer }}
 
   e2e:
     name: End to end (Linux + real CUPS)

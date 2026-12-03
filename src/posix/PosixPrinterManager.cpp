@@ -1206,6 +1206,10 @@ public:
     virtual std::string getOneJob(const PrinterName &name, int jobId, JobInfo &job);
     virtual std::string setJob(const PrinterName &name, int jobId,
                                const std::string &command, bool &done);
+    virtual std::string setQueueState(const PrinterName &name, const std::string &action,
+                                      bool &done);
+    virtual std::string setDefaultPrinter(const PrinterName &name);
+    virtual std::vector<std::string> getSupportedQueueActions();
     virtual std::string printDirect(const PrinterName &name, const std::string &docName,
                                     const std::string &type, const std::string &data,
                                     const PrintOptions &options, int &jobId);
@@ -1821,6 +1825,43 @@ std::string PosixPrinterManager::setJob(const PrinterName &name, int jobId,
     return std::string();
 }
 
+/**
+ * Sends one administration request for a queue to the CUPS server.
+ *
+ * CUPS 2.x removed cupsEnable/cupsDisable/cupsPurgeJobs from the library, so the
+ * IPP operations are sent directly, to the same "/admin/" resource the CUPS
+ * command line tools use (see systemv/cupsaccept.c and systemv/lpadmin.c in the
+ * CUPS sources). `extra` adds an optional boolean attribute, used by Purge-Jobs.
+ */
+std::string sendAdminRequest(ipp_op_t operation, const std::string &queue,
+                             const char *extraName, const std::string &resource)
+{
+    IppClient client;
+    if (!client.connected())
+    {
+        return client.connectionError();
+    }
+
+    ipp_t *request = ippNewRequest(operation);
+    const std::string uri = printerUri(queue);
+    ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_URI, "printer-uri", NULL, uri.c_str());
+    ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_NAME, "requesting-user-name", NULL,
+                 cupsUser());
+    if (extraName != NULL)
+    {
+        ippAddBoolean(request, IPP_TAG_OPERATION, extraName, 1);
+    }
+
+    std::string error;
+    ipp_t *response = client.send(request, resource, error);
+    if (response == NULL)
+    {
+        return error;
+    }
+    IppMessage message(response);
+    return std::string();
+}
+
 /** Maps per job options to the IPP keywords CUPS understands. */
 void appendJobOptions(const PrintOptions &options, int &numOptions, cups_option_t **list)
 {
@@ -2053,6 +2094,118 @@ std::vector<std::string> PosixPrinterManager::getSupportedJobCommands()
     commands.push_back("HOLD");
     commands.push_back("RELEASE");
     return commands;
+}
+
+/**
+ * Queue administration.
+ *
+ * CUPS has no single "purge" call in the library any more, so the three actions
+ * map to the IPP operations the CUPS command line tools themselves send to the
+ * /admin/ resource.
+ */
+std::string PosixPrinterManager::setQueueState(const PrinterName &name, const std::string &action,
+                                               bool &done)
+{
+    done = false;
+
+    const std::string normalised = normaliseJobCommand(action);
+    ipp_op_t operation = IPP_OP_PAUSE_PRINTER;
+    const char *extra = NULL;
+    if (normalised == "PAUSE")
+    {
+        operation = IPP_OP_PAUSE_PRINTER;
+    }
+    else if (normalised == "RESUME")
+    {
+        operation = IPP_OP_RESUME_PRINTER;
+    }
+    else if (normalised == "PURGE")
+    {
+        operation = IPP_OP_PURGE_JOBS;
+        extra = "purge-jobs";
+    }
+    else
+    {
+        std::string message = "unsupported queue action \"" + action + "\"; supported actions are ";
+        const std::vector<std::string> &actions = allQueueActions();
+        for (size_t i = 0; i < actions.size(); ++i)
+        {
+            if (i != 0)
+            {
+                message += ", ";
+            }
+            message += actions[i];
+        }
+        return message;
+    }
+
+    if (name.empty())
+    {
+        return "printer name required";
+    }
+
+    const std::string queue = queueName(name);
+    // Report a missing queue with the same "printer not found" prefix the rest of
+    // the API uses, instead of CUPS' client-error-not-found for the /admin/ call.
+    NamedDest existing(cupsGetNamedDest(CUPS_HTTP_DEFAULT, queue.c_str(), NULL));
+    if (existing.dest == NULL)
+    {
+        return "printer not found: " + name;
+    }
+
+    std::string error = sendAdminRequest(operation, queue, extra, "/admin/");
+    if (!error.empty())
+    {
+        // Administering a queue is an authenticated operation on CUPS: say so
+        // when the server refuses instead of leaving a bare IPP status.
+        if (error.find("client-error-forbidden") != std::string::npos ||
+            error.find("client-error-not-authenticated") != std::string::npos)
+        {
+            error += " (queue administration requires an authenticated CUPS administrator: "
+                     "run as root, or as a user in the lpadmin group)";
+        }
+        return error;
+    }
+    done = true;
+    return std::string();
+}
+
+std::string PosixPrinterManager::setDefaultPrinter(const PrinterName &name)
+{
+    if (name.empty())
+    {
+        return "printer name required";
+    }
+
+    const std::string queue = queueName(name);
+
+    // The queue has to exist: CUPS-Set-Default would otherwise create nothing but
+    // answer with a confusing error, and the message of getOnePrinter is clearer.
+    NamedDest dest(cupsGetNamedDest(CUPS_HTTP_DEFAULT, queue.c_str(), NULL));
+    if (dest.dest == NULL)
+    {
+        return "printer not found: " + name;
+    }
+
+    // lpadmin -d sends CUPS-Set-Default to /admin/ (see systemv/lpadmin.c).
+    std::string error = sendAdminRequest(IPP_OP_CUPS_SET_DEFAULT, queue, NULL, "/admin/");
+    if (!error.empty())
+    {
+        return error;
+    }
+
+    const char *current = cupsGetDefault2(CUPS_HTTP_DEFAULT);
+    if (current == NULL || queue != current)
+    {
+        return "CUPS did not accept \"" + name + "\" as the default destination";
+    }
+    return std::string();
+}
+
+/** Pause-Printer, Resume-Printer and Purge-Jobs are all available on CUPS. */
+std::vector<std::string> PosixPrinterManager::getSupportedQueueActions()
+{
+    return allQueueActions();
 }
 
 /** CUPS accepts every option of PrintOptions. */

@@ -601,6 +601,58 @@ Napi::Value SetJob(const Napi::CallbackInfo &info)
     return Napi::Boolean::New(env, done);
 }
 
+/** setQueueState(printerName, action) */
+Napi::Value SetQueueState(const Napi::CallbackInfo &info)
+{
+    Napi::Env env = info.Env();
+    std::string name;
+    std::string action;
+    if (!readString(info, 0, "printerName", name, true) ||
+        !readString(info, 1, "action", action, true))
+    {
+        return env.Undefined();
+    }
+    if (action.empty())
+    {
+        return fail(env, "action is required");
+    }
+
+    std::unique_ptr<PrinterManager> manager = newManager();
+    bool done = false;
+    std::string error = manager->setQueueState(name, action, done);
+    if (!error.empty())
+    {
+        return fail(env, error);
+    }
+    return Napi::Boolean::New(env, done);
+}
+
+/** setDefaultPrinter(printerName) */
+Napi::Value SetDefaultPrinter(const Napi::CallbackInfo &info)
+{
+    Napi::Env env = info.Env();
+    std::string name;
+    if (!readString(info, 0, "printerName", name, true))
+    {
+        return env.Undefined();
+    }
+
+    std::unique_ptr<PrinterManager> manager = newManager();
+    std::string error = manager->setDefaultPrinter(name);
+    if (!error.empty())
+    {
+        return fail(env, error);
+    }
+    return Napi::Boolean::New(env, true);
+}
+
+Napi::Value GetSupportedQueueActions(const Napi::CallbackInfo &info)
+{
+    Napi::Env env = info.Env();
+    std::unique_ptr<PrinterManager> manager = newManager();
+    return toArray(env, manager->getSupportedQueueActions());
+}
+
 /** printDirect(data, printerName, docName, type[, options]) */
 Napi::Value PrintDirect(const Napi::CallbackInfo &info)
 {
@@ -763,6 +815,9 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
     exports.Set("getSupportedPrintFormats", Napi::Function::New(env, GetSupportedPrintFormats));
     exports.Set("getSupportedJobCommands", Napi::Function::New(env, GetSupportedJobCommands));
     exports.Set("getSupportedPrintOptions", Napi::Function::New(env, GetSupportedPrintOptions));
+    exports.Set("getSupportedQueueActions", Napi::Function::New(env, GetSupportedQueueActions));
+    exports.Set("setQueueState", Napi::Function::New(env, SetQueueState));
+    exports.Set("setDefaultPrinter", Napi::Function::New(env, SetDefaultPrinter));
     return exports;
 }
 

@@ -316,6 +316,35 @@ public:
         return true;
     }
 
+    /**
+     * Opens the printer with the access a queue administration call needs.
+     *
+     * The plain open() above asks for PRINTER_ACCESS_USE, which is enough to read
+     * and to spool but makes SetPrinterW fail with ERROR_ACCESS_DENIED.
+     */
+    bool openForAdmin(const std::wstring &printerName)
+    {
+        close();
+        if (printerName.empty())
+        {
+            return false;
+        }
+        PRINTER_DEFAULTSW defaults;
+        defaults.pDatatype = NULL;
+        defaults.pDevMode = NULL;
+        // The least access SetPrinterW needs. Asking for PRINTER_ALL_ACCESS makes
+        // OpenPrinterW fail with ERROR_ACCESS_DENIED on queues where the user can
+        // administer but not rewrite the security descriptor (Microsoft Print to
+        // PDF, for example).
+        defaults.DesiredAccess = PRINTER_ACCESS_ADMINISTER | PRINTER_ACCESS_USE;
+        if (!OpenPrinterW(const_cast<LPWSTR>(printerName.c_str()), &_handle, &defaults))
+        {
+            _handle = NULL;
+            return false;
+        }
+        return true;
+    }
+
     void close()
     {
         if (_handle != NULL)
@@ -1442,6 +1471,10 @@ public:
     virtual std::string getOneJob(const PrinterName &name, int jobId, JobInfo &job);
     virtual std::string setJob(const PrinterName &name, int jobId, const std::string &command,
                                bool &done);
+    virtual std::string setQueueState(const PrinterName &name, const std::string &action,
+                                      bool &done);
+    virtual std::string setDefaultPrinter(const PrinterName &name);
+    virtual std::vector<std::string> getSupportedQueueActions();
     virtual std::string printDirect(const PrinterName &name, const std::string &docName,
                                     const std::string &type, const std::string &data,
                                     const PrintOptions &options, int &jobId);
@@ -2098,6 +2131,97 @@ std::string WinPrinterManager::printFile(const PrinterName &name, const std::str
 
     jobId = static_cast<int>(writer.jobId());
     return std::string();
+}
+
+std::string WinPrinterManager::setQueueState(const PrinterName &name, const std::string &action,
+                                             bool &done)
+{
+    done = false;
+
+    const std::string normalised = normaliseJobCommand(action);
+    DWORD control = 0;
+    if (normalised == "PAUSE")
+    {
+        control = PRINTER_CONTROL_PAUSE;
+    }
+    else if (normalised == "RESUME")
+    {
+        control = PRINTER_CONTROL_RESUME;
+    }
+    else if (normalised == "PURGE")
+    {
+        // Deletes every job of the queue, the spooler's own "purge".
+        control = PRINTER_CONTROL_PURGE;
+    }
+    else
+    {
+        std::string message = "unsupported queue action \"" + action + "\"; supported actions are ";
+        const std::vector<std::string> &actions = allQueueActions();
+        for (size_t i = 0; i < actions.size(); ++i)
+        {
+            if (i != 0)
+            {
+                message += ", ";
+            }
+            message += actions[i];
+        }
+        return message;
+    }
+
+    std::wstring wideName = utf8ToWide(name);
+    if (wideName.empty())
+    {
+        return "printer name must not be empty";
+    }
+
+    PrinterHandle handle;
+    if (!handle.openForAdmin(wideName))
+    {
+        DWORD code = GetLastError();
+        if (code == ERROR_ACCESS_DENIED)
+        {
+            return "cannot administer \"" + name +
+                   "\": Windows denied the access (run as an administrator, or as a user "
+                   "allowed to manage printers)";
+        }
+        return queueOpenError(name, code);
+    }
+
+    if (!SetPrinterW(handle.get(), 0, NULL, control))
+    {
+        DWORD code = GetLastError();
+        return errorWithCode("SetPrinterW(" + normalised + ") failed on printer \"" + name + "\"",
+                             code);
+    }
+
+    done = true;
+    return std::string();
+}
+
+std::string WinPrinterManager::setDefaultPrinter(const PrinterName &name)
+{
+    std::wstring wideName = utf8ToWide(name);
+    if (wideName.empty())
+    {
+        return "printer name must not be empty";
+    }
+
+    // SetDefaultPrinterW sets the per-user default of this Windows session.
+    if (!SetDefaultPrinterW(wideName.c_str()))
+    {
+        DWORD code = GetLastError();
+        if (code == ERROR_INVALID_PRINTER_NAME)
+        {
+            return "printer not found: " + name;
+        }
+        return errorWithCode("SetDefaultPrinterW(\"" + name + "\") failed", code);
+    }
+    return std::string();
+}
+
+std::vector<std::string> WinPrinterManager::getSupportedQueueActions()
+{
+    return allQueueActions();
 }
 
 std::vector<std::string> WinPrinterManager::getSupportedPrintFormats()

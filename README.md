@@ -40,11 +40,12 @@ printing.setJob('office', jobId, 'CANCEL');
 5. [Job commands and print formats per platform](#job-commands-and-print-formats-per-platform)
 6. [Asynchronous printing](#asynchronous-printing)
 7. [Per job print options](#per-job-print-options)
-8. [Errors](#errors)
-9. [Testing](#testing)
-10. [Architecture](#architecture)
-11. [Migrating from the 1.x API](#migrating-from-the-1x-api)
-12. [Limitations](#limitations)
+8. [Queue administration](#queue-administration)
+9. [Errors](#errors)
+10. [Testing](#testing)
+11. [Architecture](#architecture)
+12. [Migrating from the 1.x API](#migrating-from-the-1x-api)
+13. [Limitations](#limitations)
 
 ---
 
@@ -140,6 +141,10 @@ import { getPrinters, printFile } from 'node-printing';
 | `getJob(printerName, jobId)` | One job. |
 | `setJob(printerName, jobId, command)` | Controls a job (cancel, pause/hold, resume/release, restart, delete...). Returns `true` when the spooler accepted the command. |
 | `cancelJob(printerName, jobId)` | Shorthand for `setJob(printerName, jobId, 'CANCEL')`. |
+| `setQueueState(printerName, action)` | Controls a whole queue: `'PAUSE'`, `'RESUME'` or `'PURGE'`. Returns `true` when accepted. |
+| `pauseQueue` / `resumeQueue` / `purgeQueue(printerName)` | Shorthands for the three queue actions. |
+| `setDefaultPrinter(printerName)` | Makes the queue the default destination, verified before returning. |
+| `getSupportedQueueActions()` | Queue actions honoured on this platform. |
 | `getSupportedJobCommands()` | Commands accepted by `setJob` on this platform. |
 | `getSupportedPrintFormats()` | Data types accepted by the print functions. |
 | `printDirect(data, printerName[, docName][, type][, options])` | Sends a string, `Buffer` or `TypedArray`. Returns the spooler job id. |
@@ -333,6 +338,41 @@ than ignored:
   `RAW` and `XPS_PASS` and answer `ERROR_INVALID_DATATYPE` (1804) for `TEXT` or
   `PDF`. `getSupportedPrintFormats()` lists the platform's formats, not the
   driver's.
+
+## Queue administration
+
+The jobs are not the only thing that can be controlled: a queue can be paused,
+resumed, emptied or made the default destination.
+
+```js
+printing.pauseQueue('office');            // stops printing, jobs stay queued
+printing.resumeQueue('office');           // lets it print again
+printing.purgeQueue('office');            // deletes every queued job
+printing.setDefaultPrinter('office');     // makes it the system default
+
+printing.setQueueState('office', 'PAUSE'); // generic form
+printing.getSupportedQueueActions();       // ['PAUSE', 'RESUME', 'PURGE']
+```
+
+| Function | Windows | Linux/macOS |
+| --- | --- | --- |
+| `pauseQueue`, `resumeQueue` | `SetPrinterW` with `PRINTER_CONTROL_PAUSE` / `RESUME` | IPP `Pause-Printer` / `Resume-Printer` |
+| `purgeQueue` | `SetPrinterW` with `PRINTER_CONTROL_PURGE` | IPP `Purge-Jobs` |
+| `setDefaultPrinter` | `SetDefaultPrinterW`: the default of the current Windows session | `CUPS-Set-Default` to `/admin/`, what `lpadmin -d` sends: the server default |
+
+Notes:
+
+- Both `setDefaultPrinter` implementations verify the result before returning,
+  so a `true` means the system really reports that queue as the default.
+- Administering a queue needs permission for it. On Windows the queue handle is
+  opened with `PRINTER_ACCESS_ADMINISTER`; a queue whose ACL does not grant it
+  (Microsoft Print to PDF on a standard account, for example) fails with
+  `cannot administer "<queue>": Windows denied the access (...)`. On CUPS the
+  request is authenticated, so it needs root or a user in the `lpadmin` group,
+  and the error says so.
+- `setDefaultPrinter` on CUPS changes the server default, which affects every
+  user of that server, exactly like `lpadmin -d`. The per-user default of the
+  command line tools (`~/.cups/lpoptions`) is a different thing.
 
 ## Errors
 

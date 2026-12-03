@@ -278,6 +278,13 @@ inline const std::vector<std::string> &allJobCommands()
     return commands;
 }
 
+/** Canonical queue actions; implementations support a documented subset. */
+inline const std::vector<std::string> &allQueueActions()
+{
+    static const std::vector<std::string> actions = {"PAUSE", "RESUME", "PURGE"};
+    return actions;
+}
+
 inline const char *orientationToString(Orientation value)
 {
     return value == LANDSCAPE ? "LANDSCAPE" : "PORTRAIT";
@@ -353,6 +360,17 @@ public:
      *  The command outcome is reported in `done`. */
     virtual std::string setJob(const PrinterName &name, int jobId,
                                const std::string &command, bool &done) = 0;
+
+    /** Control a whole queue: PAUSE, RESUME or PURGE (delete every queued job).
+     *  The outcome is reported in `done`. */
+    virtual std::string setQueueState(const PrinterName &name, const std::string &action,
+                                      bool &done) = 0;
+
+    /** Makes the queue the default destination of the system. */
+    virtual std::string setDefaultPrinter(const PrinterName &name) = 0;
+
+    /** Queue actions accepted by setQueueState on this platform. */
+    virtual std::vector<std::string> getSupportedQueueActions() = 0;
 
     /** Send a buffer/text to a queue; returns the spooler job id.
      *  `options` overrides the queue configuration for this job only. */

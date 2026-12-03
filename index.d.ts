@@ -2,7 +2,12 @@
  * Type definitions for node-printing (package "printing").
  */
 
-/** Document data type accepted by printDirect/printFile. */
+/** Queue action accepted by setQueueState. */
+export type QueueAction = 'PAUSE' | 'RESUME' | 'PURGE' | (string & {});
+
+/**
+ * Document data type accepted by printDirect/printFile.
+ */
 export type PrintFormat =
   | 'RAW'
   | 'TEXT'
@@ -197,6 +202,28 @@ export function setJob(printerName: string, jobId: number, command: JobCommand):
 /** Cancels a job (shorthand for setJob(printerName, jobId, 'CANCEL')). */
 export function cancelJob(printerName: string, jobId: number): boolean;
 
+/** Queue actions accepted by setQueueState on this platform. */
+export function getSupportedQueueActions(): string[];
+
+/** Controls a whole queue: PAUSE, RESUME or PURGE. */
+export function setQueueState(printerName: string, action: QueueAction): boolean;
+
+/** Stops a queue: jobs stay queued and nothing is printed. */
+export function pauseQueue(printerName: string): boolean;
+
+/** Lets a paused queue print again. */
+export function resumeQueue(printerName: string): boolean;
+
+/** Deletes every job of the queue. */
+export function purgeQueue(printerName: string): boolean;
+
+/**
+ * Makes the queue the default destination: the user session default on Windows
+ * (SetDefaultPrinterW) and the server default on CUPS (CUPS-Set-Default, which
+ * is what `lpadmin -d` sends).
+ */
+export function setDefaultPrinter(printerName: string): boolean;
+
 /** Commands accepted by setJob on this platform. */
 export function getSupportedJobCommands(): string[];
 
@@ -256,7 +283,13 @@ declare const printing: {
   getJob: typeof getJob;
   setJob: typeof setJob;
   cancelJob: typeof cancelJob;
+  setQueueState: typeof setQueueState;
+  pauseQueue: typeof pauseQueue;
+  resumeQueue: typeof resumeQueue;
+  purgeQueue: typeof purgeQueue;
+  setDefaultPrinter: typeof setDefaultPrinter;
   getSupportedJobCommands: typeof getSupportedJobCommands;
+  getSupportedQueueActions: typeof getSupportedQueueActions;
   getSupportedPrintFormats: typeof getSupportedPrintFormats;
   getSupportedPrintOptions: typeof getSupportedPrintOptions;
   printDirect: typeof printDirect;
