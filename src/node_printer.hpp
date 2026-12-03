@@ -17,6 +17,9 @@ Napi::Value GetPrinter(const Napi::CallbackInfo &info);
 /** Default configuration of one queue. */
 Napi::Value GetPrinterDevMode(const Napi::CallbackInfo &info);
 
+/** What one queue can do (paper, trays, duplex, colour, resolutions). */
+Napi::Value GetPrinterCapabilities(const Napi::CallbackInfo &info);
+
 /** Driver options of one queue. */
 Napi::Value GetPrinterDriverOptions(const Napi::CallbackInfo &info);
 

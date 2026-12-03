@@ -126,6 +126,35 @@ struct PrinterDevMode
     int resolutionY = 0;       // dpi, 0 when unknown
 };
 
+/** One resolution the device supports, in dots per inch. */
+struct Resolution
+{
+    int x = 0;
+    int y = 0;
+};
+
+/**
+ * What a queue can do, as opposed to how it is configured (PrinterDevMode).
+ *
+ * Every list is empty when the queue does not report the capability, so a caller
+ * can offer a drop-down from a non empty list and fall back to free text
+ * otherwise. Two values are always present because every device can do them:
+ * SIMPLEX in duplexModes and MONOCHROME in colorModes.
+ */
+struct PrinterCapabilities
+{
+    std::vector<std::string> paperSizes;  // canonical names: "A4", "LETTER"... or the driver text
+    std::vector<std::string> mediaTypes;  // "Plain", "Glossy"...
+    std::vector<std::string> inputSlots;  // "Auto", "Tray 1", "Manual"...
+    std::vector<std::string> duplexModes; // subset of SIMPLEX | VERTICAL | HORIZONTAL
+    std::vector<std::string> colorModes;  // subset of MONOCHROME | COLOR
+    std::vector<Resolution> resolutions;  // dpi pairs, empty when unknown
+    bool pageRanges = false;              // can page ranges be set per job?
+    // What the platform reports, without normalisation: PPD option keywords,
+    // IPP attribute values or the driver's own strings.
+    std::map<std::string, std::vector<std::string> > raw;
+};
+
 /**
  * Per job overrides of the queue configuration.
  *
@@ -343,6 +372,12 @@ public:
 
     /** Default configuration of a queue (paper, duplex, colour, quality...). */
     virtual std::string getPrinterDevMode(const PrinterName &name, PrinterDevMode &devMode) = 0;
+
+    /** What a queue can do: available paper, trays, duplex, colour, resolutions.
+     *  Empty lists when the queue reports nothing; a missing queue or a dead
+     *  spooler is the only failure. */
+    virtual std::string getPrinterCapabilities(const PrinterName &name,
+                                               PrinterCapabilities &capabilities) = 0;
 
     /** Driver options: Windows printer data / CUPS PPD choices. Best effort. */
     virtual std::string getPrinterDriverOptions(const PrinterName &name,

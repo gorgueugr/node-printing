@@ -132,6 +132,37 @@ export interface PrinterDevMode {
 }
 
 /**
+ * What a queue can do, as opposed to how it is currently configured
+ * (`PrinterDevMode`). Arrays are empty when the queue does not report that
+ * capability, so a UI can offer a drop-down from a non-empty array and fall
+ * back to something else when it is empty.
+ */
+export interface PrinterCapabilities {
+  /** Canonical paper names ("A4", "LETTER"...) or the text of the driver. */
+  paperSizes: string[];
+  /** "Plain", "Glossy"... */
+  mediaTypes: string[];
+  /** "Auto", "Tray 1", "Manual"... */
+  inputSlots: string[];
+  /**
+   * Subset of the `PrinterDevMode.duplex` vocabulary. Always contains
+   * "SIMPLEX"; "VERTICAL" and "HORIZONTAL" only when the queue reports duplex.
+   */
+  duplexModes: Array<'SIMPLEX' | 'VERTICAL' | 'HORIZONTAL' | (string & {})>;
+  /** Always contains "MONOCHROME"; "COLOR" when the queue reports colour. */
+  colorModes: Array<'MONOCHROME' | 'COLOR' | (string & {})>;
+  /** Supported resolutions in dots per inch, empty when unknown. */
+  resolutions: Array<{ x: number; y: number }>;
+  /** True when page ranges can be set per job (CUPS; false on Windows). */
+  pageRanges: boolean;
+  /**
+   * What the platform reported, without normalisation: PPD option keywords on
+   * CUPS, IPP attribute values for raw queues, the driver strings on Windows.
+   */
+  raw: Record<string, string[]>;
+}
+
+/**
  * Driver options: { optionKeyword: { choice: isSelected } }.
  *
  * CUPS fills this from the PPD, so exactly one choice per keyword is selected.
@@ -183,6 +214,9 @@ export function getPrinter(printerName: string): PrinterInfo;
 
 /** Default configuration of a queue. */
 export function getPrinterDevMode(printerName: string): PrinterDevMode;
+
+/** What a queue can do: the available values, not the current defaults. */
+export function getPrinterCapabilities(printerName: string): PrinterCapabilities;
 
 /**
  * Driver options of a queue. Empty object for queues without driver options
@@ -272,12 +306,57 @@ export function printFileAsync(
   options?: PrintOptions
 ): Promise<number>;
 
+/**
+ * Event delivered to the `watchJobs` callback.
+ *
+ * `added` carries `previous: null`; `changed` and `removed` carry the last
+ * snapshot of the job in `previous` (for `removed`, `job` is that same
+ * snapshot, so a consumer never has to read `previous` to know the job).
+ * An `error` event carries the spooler error instead: the watch keeps polling
+ * unless `fatal` is true, which happens after five failures in a row and means
+ * the watch stopped itself.
+ */
+export type JobEvent =
+  | { type: 'added'; job: JobInfo; previous: null }
+  | { type: 'changed'; job: JobInfo; previous: JobInfo }
+  | { type: 'removed'; job: JobInfo; previous: JobInfo }
+  | { type: 'error'; error: Error; fatal: boolean };
+
+/** Options of `watchJobs`. */
+export interface JobWatchOptions {
+  /** Poll interval in milliseconds, at least 100. Defaults to 1000. */
+  intervalMs?: number;
+  /** Also list completed jobs. Defaults to false. */
+  includeCompleted?: boolean;
+}
+
+/**
+ * Handle of a running watch. Call `stop()` to end it; the call is idempotent.
+ * The underlying timer is unref'ed, so it does not keep the process alive.
+ */
+export interface JobWatchHandle {
+  stop(): void;
+}
+
+/**
+ * Watches jobs without polling by hand: lists the queues every `intervalMs`
+ * and reports `added`, `changed` (state or status differs) and `removed` jobs.
+ * Jobs already queued when the watch starts are the baseline and produce no
+ * events.
+ */
+export function watchJobs(
+  printerName: string | undefined,
+  callback: (event: JobEvent) => void,
+  options?: JobWatchOptions
+): JobWatchHandle;
+
 declare const printing: {
   getPrinters: typeof getPrinters;
   getDefaultPrinterName: typeof getDefaultPrinterName;
   getDefaultPrinter: typeof getDefaultPrinter;
   getPrinter: typeof getPrinter;
   getPrinterDevMode: typeof getPrinterDevMode;
+  getPrinterCapabilities: typeof getPrinterCapabilities;
   getPrinterDriverOptions: typeof getPrinterDriverOptions;
   getJobs: typeof getJobs;
   getJob: typeof getJob;
@@ -292,6 +371,7 @@ declare const printing: {
   getSupportedQueueActions: typeof getSupportedQueueActions;
   getSupportedPrintFormats: typeof getSupportedPrintFormats;
   getSupportedPrintOptions: typeof getSupportedPrintOptions;
+  watchJobs: typeof watchJobs;
   printDirect: typeof printDirect;
   printDirectAsync: typeof printDirectAsync;
   printFile: typeof printFile;

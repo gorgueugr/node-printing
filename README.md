@@ -39,28 +39,57 @@ printing.setJob('office', jobId, 'CANCEL');
 4. [Data types](#data-types)
 5. [Job commands and print formats per platform](#job-commands-and-print-formats-per-platform)
 6. [Asynchronous printing](#asynchronous-printing)
-7. [Per job print options](#per-job-print-options)
-8. [Queue administration](#queue-administration)
-9. [Errors](#errors)
-10. [Testing](#testing)
-11. [Architecture](#architecture)
-12. [Migrating from the 1.x API](#migrating-from-the-1x-api)
-13. [Limitations](#limitations)
+7. [Watching jobs](#watching-jobs)
+8. [Per job print options](#per-job-print-options)
+9. [Printer capabilities](#printer-capabilities)
+10. [Queue administration](#queue-administration)
+11. [Errors](#errors)
+12. [Testing](#testing)
+13. [Architecture](#architecture)
+14. [Migrating from the 1.x API](#migrating-from-the-1x-api)
+15. [Limitations](#limitations)
 
 ---
 
 ## Requirements and installation
 
-| Platform | Requirements |
+```bash
+npm install node-printing
+```
+
+The package ships prebuilt addons for the common platforms, so a normal install
+is a download: no compiler, no CUPS headers, no Python.
+
+| Prebuild directory | Platform | Architecture |
+| --- | --- | --- |
+| `prebuilds/win32-x64` | Windows | x64 |
+| `prebuilds/linux-x64` | Linux, glibc | x64 |
+| `prebuilds/darwin-x64` | macOS | Intel |
+| `prebuilds/darwin-arm64` | macOS | Apple silicon |
+
+Everywhere else — Windows and Linux on ARM, Alpine and other musl
+distributions, any architecture missing from that table — `npm install` compiles
+the addon, and then the toolchain below is required:
+
+| Platform | Build requirements |
 | --- | --- |
 | Linux | Node.js >= 18, python3, a C++17 compiler and the CUPS development headers: `sudo apt install libcups2-dev` (Debian/Ubuntu), `sudo dnf install cups-devel` (Fedora/RHEL), `apk add cups-dev` (Alpine). |
 | macOS | Node.js >= 18 and the Xcode command line tools (`xcode-select --install`). CUPS and its headers ship with the system. |
 | Windows | Node.js >= 18 and the Visual Studio Build Tools with the *Desktop development with C++* workload (`npm install --global windows-build-tools` is **not** needed on modern Node). |
 
-The addon is compiled on install:
+The prebuilds are built against N-API v8, which is stable across Node versions:
+one binary covers every supported release (>= 18). They are tied to the platform
+and to its spooler, though — a Linux binary cannot be loaded on Windows — and
+the Linux one is glibc, so it is ignored on musl. `lib/binding.cjs` looks for
+`build/Release` first and for the prebuilds after it, so a local `npm run
+rebuild` always wins, and a prebuild that fails to load falls through to the next
+candidate instead of hiding a working build.
+
+Compile instead of using the shipped binary (after changing the C++ sources, or
+when the prebuild does not run on this machine):
 
 ```bash
-npm install node-printing
+npm rebuild node-printing --build-from-source
 ```
 
 If the compile step is skipped (or you change the C++ sources), rebuild it:
@@ -70,7 +99,10 @@ npm run rebuild
 ```
 
 `node-gyp` is the build tool; it is a devDependency of this package, so no global
-installation is required.
+installation is required. The prebuilds themselves are generated with
+`npm run prebuilds` (prebuildify) and published inside the tarball, not committed
+to git: they are large, they are produced per platform by CI, and a git checkout
+is expected to have a toolchain.
 
 ### Windows, WSL and the Linux build
 
@@ -136,6 +168,7 @@ import { getPrinters, printFile } from 'node-printing';
 | `getDefaultPrinter()` | The default queue as a `PrinterInfo`, or `null`. |
 | `getPrinter(printerName)` | One queue. `"queue/instance"` is accepted on CUPS. |
 | `getPrinterDevMode(printerName)` | Default configuration: paper, orientation, duplex, colour, quality, tray, resolution. |
+| `getPrinterCapabilities(printerName)` | What the queue can do: available paper sizes, media types, trays, duplex and colour modes, resolutions, page range support. |
 | `getPrinterDriverOptions(printerName)` | Driver options as `{ keyword: { choice: selected } }`. Empty object for raw queues. |
 | `getJobs([printerName][, includeCompleted])` | Jobs of one queue, or of every queue when the name is omitted. `includeCompleted` (default `false`) adds finished and cancelled jobs. |
 | `getJob(printerName, jobId)` | One job. |
@@ -152,6 +185,7 @@ import { getPrinters, printFile } from 'node-printing';
 | `printFile(filename, docName, printerName, type[, options])` | Sends a file without loading it into memory. Returns the job id. |
 | `printFileAsync(filename, docName, printerName, type[, options])` | Same, asynchronous: returns `Promise<number>`. |
 | `getSupportedPrintOptions()` | Per job options honoured on this platform. |
+| `watchJobs([printerName], callback[, options])` | Watches the queues and calls back with `added`, `changed`, `removed` and `error` events. Returns a handle with `stop()`. |
 
 Notes:
 
@@ -221,6 +255,25 @@ Notes:
 Duplex follows the printing industry convention: `VERTICAL` is *long edge*
 binding, `HORIZONTAL` is *short edge* binding.
 
+### `PrinterCapabilities`
+
+What the queue can do, as opposed to how it is configured:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `paperSizes` | string[] | Canonical paper names (`'A4'`, `'LETTER'`...) or, for a size the maps do not know, the text of the driver. |
+| `mediaTypes` | string[] | `'Plain'`, `'Glossy'`... |
+| `inputSlots` | string[] | `'Auto'`, `'Tray 1'`, `'Manual'`... |
+| `duplexModes` | string[] | Subset of `'SIMPLEX'`, `'VERTICAL'`, `'HORIZONTAL'`; always contains `'SIMPLEX'`. |
+| `colorModes` | string[] | Subset of `'MONOCHROME'`, `'COLOR'`; always contains `'MONOCHROME'`. |
+| `resolutions` | `Array<{x, y}>` | Supported resolutions in dpi. |
+| `pageRanges` | boolean | `true` when a job can carry a page range (CUPS). |
+| `raw` | `Record<string, string[]>` | What the platform reported, without normalisation. |
+
+Every list is empty when the queue does not report that capability, so a UI can
+build a drop-down from a non-empty list and fall back to something else
+otherwise.
+
 ## Job commands and print formats per platform
 
 `getSupportedJobCommands()` is the authoritative list for the machine you are
@@ -264,6 +317,72 @@ thread pool and return a promise:
 ```js
 const jobId = await printing.printDirectAsync(bigBuffer, 'office', 'big-report.ps', 'POSTSCRIPT');
 ```
+
+## Watching jobs
+
+Polling `getJobs()` by hand means picking an interval and diffing the results
+yourself. `watchJobs` does that for you: it lists the watched queues every
+`intervalMs`, compares the jobs by id against the previous poll and reports what
+happened.
+
+```js
+const handle = printing.watchJobs(
+  'office', // a queue name; pass undefined to watch every queue
+  (event) => {
+    switch (event.type) {
+      case 'added':
+        console.log(`#${event.job.id} queued: ${event.job.name}`);
+        break;
+      case 'changed':
+        console.log(`#${event.job.id} ${event.previous.state} -> ${event.job.state}`);
+        break;
+      case 'removed':
+        console.log(`#${event.job.id} left the queue (last state ${event.job.state})`);
+        break;
+      case 'error':
+        console.error('spooler error:', event.error.message);
+        break;
+    }
+  },
+  { intervalMs: 1000, includeCompleted: false } // both optional
+);
+
+// when the watch is no longer needed
+handle.stop();
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `intervalMs` | `1000` | Poll interval in milliseconds, at least `100`. |
+| `includeCompleted` | `false` | Also list completed jobs, so their last state change and their removal are reported. |
+
+The events are:
+
+| Event | When | `job` | `previous` |
+| --- | --- | --- | --- |
+| `added` | A job id appears in the listing. | The new job. | `null`. |
+| `changed` | `state` or `status` of a known job differs. | The job now. | The job from the previous poll. |
+| `removed` | A known job id is no longer listed. | Its last snapshot. | The same snapshot. |
+| `error` | The spooler call failed. | — | — (`error` carries the `Error`, plus `fatal`). |
+
+Semantics worth knowing:
+
+- The first poll is a baseline: jobs already queued when the watch starts produce
+  no `added` event, so the callback only sees what changes from then on.
+- `changed` is driven by `state` and `status` only, not by progress counters. For
+  page level progress read `job.pagesPrinted` and compare it yourself.
+- The timer is **unref'ed**: a script whose only remaining work is a watch exits
+  on its own instead of being kept alive by the interval. Call `handle.stop()`
+  when the watch should end while the process keeps running; `stop()` is
+  idempotent, so calling it twice is harmless.
+- Spooler failures (a queue that disappeared, a stopped CUPS daemon) are reported
+  as `{ type: 'error', error }` events; they are never thrown and never kill the
+  process. The watch keeps polling and forgets the failure on the next successful
+  poll, and after **five failures in a row** it stops itself and the last event
+  carries `fatal: true`, so a dead spooler does not make it spin forever.
+- Arguments are validated before anything starts: `printerName` must be a string
+  or `undefined`, `callback` must be a function, `intervalMs` must be a number
+  `>= 100` and `includeCompleted` a boolean. A bad argument throws a `TypeError`.
 
 ## Per job print options
 
@@ -338,6 +457,61 @@ than ignored:
   `RAW` and `XPS_PASS` and answer `ERROR_INVALID_DATATYPE` (1804) for `TEXT` or
   `PDF`. `getSupportedPrintFormats()` lists the platform's formats, not the
   driver's.
+
+## Printer capabilities
+
+`getPrinterDevMode()` answers *how is this queue configured right now*.
+`getPrinterCapabilities()` answers *what can it actually do*, so a UI can offer
+drop-downs instead of guessing and a caller can check a value before sending a
+job with it:
+
+```js
+const caps = printing.getPrinterCapabilities('office');
+caps.paperSizes;   // ['A4', 'A5', 'LETTER', 'LEGAL']
+caps.inputSlots;   // ['Auto', 'Tray 1', 'Tray 2', 'Manual']
+caps.duplexModes;  // ['SIMPLEX', 'VERTICAL', 'HORIZONTAL']
+caps.colorModes;   // ['MONOCHROME', 'COLOR']
+caps.resolutions;  // [{ x: 600, y: 600 }, { x: 1200, y: 1200 }]
+caps.pageRanges;   // true on CUPS, false on Windows
+```
+
+The values use the vocabulary of `PrinterDevMode` and `PrintOptions`, so a value
+read from a capability can be passed straight back:
+
+```js
+const caps = printing.getPrinterCapabilities('office');
+if (caps.duplexModes.includes('VERTICAL')) {
+  printing.printDirect(data, 'office', 'report', 'PDF', { duplex: 'VERTICAL' });
+}
+```
+
+| Capability | Windows (Winspool / GDI) | Linux & macOS (CUPS) |
+| --- | --- | --- |
+| `paperSizes` | `DeviceCapabilitiesW` with `DC_PAPERS`/`DC_PAPERNAMES`: the codes are mapped to the canonical names of the rest of the API, a size the maps do not know keeps the text of the driver | the `*PageSize` choices of the PPD, normalised (`A4`, `LETTER`...); a raw queue falls back to IPP `media-supported` |
+| `mediaTypes` | `DC_MEDIATYPES`/`DC_MEDIATYPENAMES` | the `*MediaType` choices of the PPD; a raw queue falls back to IPP `media-type-supported` |
+| `inputSlots` | `DC_BINS`/`DC_BINNAMES` | the `*InputSlot` choices of the PPD; a raw queue falls back to IPP `media-source-supported` |
+| `duplexModes` | `DC_DUPLEX`: `1` reports duplex support. The flag carries no binding, so `VERTICAL` (long edge) and `HORIZONTAL` (short edge) are both listed | the `*Duplex` choices of the PPD (`DuplexNoTumble` → `VERTICAL`, `DuplexTumble` → `HORIZONTAL`); a raw queue falls back to `sides-supported` |
+| `colorModes` | `DC_COLORDEVICE` | `*ColorDevice` plus the `ColorModel` choices; a raw queue falls back to `print-color-mode-supported` |
+| `resolutions` | `DC_ENUMRESOLUTIONS` | the `*Resolution` choices of the PPD; a raw queue falls back to `printer-resolution-supported` |
+| `pageRanges` | `false`: Winspool has no page range for a document | `true`: `page-ranges` is an IPP job attribute |
+| `raw` | the strings of the driver (`paperNames`, `binNames`, `mediaTypeNames`) | the PPD option keywords, or the IPP attribute values for a raw queue |
+
+Notes:
+
+- **Empty lists are normal.** A capability the queue does not report arrives as
+  an empty array, never as an error: only a missing queue or a dead spooler
+  throws. Text-only queues (Microsoft Print to PDF, OneNote) report paper sizes
+  and resolutions but no trays and no media types.
+- **`SIMPLEX` and `MONOCHROME` are always there**: every device can print one
+  sided, and every device can print in grey. `VERTICAL`/`HORIZONTAL` and `COLOR`
+  only appear when the queue reports them.
+- **Windows cannot tell the two duplex bindings apart** (`DC_DUPLEX` is a single
+  yes/no flag), so both are offered when the driver reports duplex support. CUPS
+  reports the exact choices of the PPD.
+- **A driver may answer only part of it.** Modern V4 "class" drivers (the
+  Microsoft IPP class driver, for example) answer the paper and colour
+  questions and often leave media types empty; older GDI drivers answer
+  everything. The `raw` field always carries what the driver actually said.
 
 ## Queue administration
 
@@ -440,8 +614,10 @@ docker run --rm -v "$PWD":/work node-printing-build bash test/docker/e2e-cups.sh
 ```
 
 GitHub Actions runs the smoke test on Linux, Windows and macOS, the spooler
-suite on Windows and macOS, this end to end test on Linux, and a check that the
-published tarball carries the sources (see `.github/workflows/ci.yml`).
+suite on Windows and macOS, this end to end test on Linux, a matrix job that
+builds the prebuilds for each platform, and a package job that checks the
+tarball carries the sources, the prebuilds and nothing else (see
+`.github/workflows/ci.yml`).
 
 ## Architecture
 
@@ -452,6 +628,8 @@ src/node_printer.cpp              N-API layer, platform independent
 src/win/WinPrinterManager.cpp     Windows backend  (Winspool, DEVMODE, Win32 errors)
 src/posix/PosixPrinterManager.cpp Linux/macOS backend (CUPS, IPP, PPD)
 lib/binding.cjs                   loads the compiled .node, explains build failures
+lib/install.cjs                   install script: prebuild if it matches, else compile
+lib/prebuilds.cjs                 which prebuilds/ files this process can load
 lib/api.cjs                       public JS API
 index.js / index.cjs / index.d.ts ESM, CommonJS and TypeScript entry points
 ```
@@ -511,8 +689,10 @@ The 1.x API only worked on Windows and returned partially filled objects. The
   (WSD queues among them) store nothing there and the result is `{}`; for paper,
   duplex, colour and quality use `getPrinterDevMode()`, which is filled from the
   DEVMODE on Windows and from the PPD on CUPS.
-- The addon has no prebuilt binaries: it compiles on install, so a toolchain is
-  required on the target machine.
+- Prebuilt binaries cover Windows x64, Linux x64 (glibc) and macOS on Intel and
+  Apple silicon. Windows and Linux on ARM, plus musl distributions such as
+  Alpine, compile on install and therefore need a toolchain on the target
+  machine.
 
 ## License
 

@@ -4,6 +4,68 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-03
+
+### Added
+
+- `getPrinterCapabilities(printerName)`: what a queue can actually do — the
+  available paper sizes, media types, input slots, duplex and colour modes,
+  resolutions, and whether the platform accepts page ranges per job. It is the
+  counterpart of `getPrinterDevMode()`, which reports the current defaults: a UI
+  can build its drop-downs from these lists, and the values use the
+  `PrinterDevMode` vocabulary so one can be passed straight back to
+  `printDirect()`/`printFile()`.
+  Windows asks the driver with `DeviceCapabilitiesW` (`DC_PAPERS`, `DC_BINS`,
+  `DC_MEDIATYPES`, `DC_ENUMRESOLUTIONS`, `DC_DUPLEX`, `DC_COLORDEVICE`) and
+  translates the codes with the maps `getPrinterDevMode()` already uses, keeping
+  the text of the driver for a size or a tray they do not know. CUPS reads the
+  choices of the queue PPD (`PageSize`, `InputSlot`, `MediaType`, `Duplex`,
+  `Resolution`, `ColorDevice`) and falls back to the IPP `media-supported`,
+  `media-type-supported`, `media-source-supported`, `sides-supported`,
+  `print-color-mode-supported` and `printer-resolution-supported` attributes for
+  a raw queue. A capability the queue does not report is an empty array, not an
+  error: only a missing queue or a dead spooler throws.
+- `watchJobs(printerName, callback, options)`: follows the jobs of one queue or
+  of every queue without polling by hand. It emits `added`, `changed` and
+  `removed` events with the job and the previous snapshot, reports spooler
+  failures as `error` events without killing the process, gives up after five
+  consecutive failures (the last one carries `fatal: true`), and returns a
+  handle whose `stop()` is idempotent. The
+  first poll is a baseline, so jobs already queued emit nothing, and the timer is
+  unref'ed, so a script that only watches still exits.
+- Prebuilt addons for Windows x64, Linux x64 (glibc) and macOS on Intel and
+  Apple silicon, shipped inside the tarball. Installing on those platforms no
+  longer needs a C++ toolchain, the CUPS headers or Python; every other platform
+  keeps compiling from source, and
+  `npm rebuild node-printing --build-from-source` forces a compile anywhere.
+- `npm run prebuilds` (prebuildify with `--napi --strip`) and a CI matrix job
+  that builds one prebuild per platform and hands the artifacts to the package
+  job.
+- `PrinterCapabilities`, `JobEvent`, `JobWatchOptions` and `JobWatchHandle`
+  types in `index.d.ts`,
+  plus README sections "Printer capabilities" and "Watching jobs".
+
+### Changed
+
+- `lib/binding.cjs` moves from a single candidate list to staged loading: it
+  asks `node-gyp-build` first (which resolves `build/Release`, then the
+  `prebuilds/<platform>-<arch>` directory) and falls back to its own candidates,
+  and a file that fails to load no longer stops the search: the remaining ones
+  are still tried. A local `npm run rebuild` still wins over a shipped prebuild,
+  and the actionable errors are unchanged.
+- `npm install` no longer runs `node-gyp rebuild` unconditionally: the new
+  `lib/install.cjs` compiles only when no prebuild matches this platform.
+- The spooler test checks the shape of the capabilities of the test queue and,
+  for a queue with a PPD, that it lists A4 and long edge duplex, and it follows
+  a real job with the watcher.
+
+### Fixed
+
+- `DeviceCapabilitiesW(DC_MEDIATYPES)` copies `DWORD` values, so the `WORD`
+  buffer used to read them was overrun by half its size and `ntdll` reported
+  heap corruption (0xc0000374) when the media types of a real driver were
+  queried. Each call now gets a buffer with the element size that call writes.
+
 ## [2.2.0] - 2026-12-03
 
 ### Added

@@ -16,6 +16,7 @@
 #include <cups/ipp.h>
 #include <cups/ppd.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -501,11 +502,106 @@ std::string mediaSourceName(const std::string &source)
     {
         return "Tray " + source.substr(5);
     }
+    // PPD choices name the tray without the dash ("Tray1"); keep the vocabulary
+    // the Windows side uses so both read the same.
+    if (startsWith(lower, "tray") && lower.size() > 4 &&
+        lower.find_first_not_of("0123456789", 4) == std::string::npos)
+    {
+        return "Tray " + source.substr(4);
+    }
     if (startsWith(lower, "cassette-"))
     {
         return "Cassette " + source.substr(9);
     }
     return source;
+}
+
+/** Appends `value` unless it is empty or already listed. */
+void appendUnique(std::vector<std::string> &values, const std::string &value)
+{
+    if (value.empty())
+    {
+        return;
+    }
+    if (std::find(values.begin(), values.end(), value) == values.end())
+    {
+        values.push_back(value);
+    }
+}
+
+/** IPP `sides` keyword -> Duplex. False when the keyword is unknown. */
+bool duplexFromSides(const std::string &sides, Duplex &duplex)
+{
+    if (sides == "one-sided" || sides == "simplex")
+    {
+        duplex = SIMPLEX;
+        return true;
+    }
+    if (sides == "two-sided-long-edge")
+    {
+        duplex = VERTICAL;
+        return true;
+    }
+    if (sides == "two-sided-short-edge")
+    {
+        duplex = HORIZONTAL;
+        return true;
+    }
+    return false;
+}
+
+/** PPD Duplex choice keyword -> Duplex. False when the keyword is unknown. */
+bool duplexFromPpdChoice(const std::string &choice, Duplex &duplex)
+{
+    if (choice == "None" || choice == "Simplex")
+    {
+        duplex = SIMPLEX;
+        return true;
+    }
+    if (choice == "DuplexNoTumble" || choice == "Duplex")
+    {
+        duplex = VERTICAL;
+        return true;
+    }
+    if (choice == "DuplexTumble")
+    {
+        duplex = HORIZONTAL;
+        return true;
+    }
+    return false;
+}
+
+/** "600dpi", "600x300dpi" or "600" -> a dpi pair. */
+bool resolutionFromKeyword(const std::string &keyword, Resolution &resolution)
+{
+    int x = 0;
+    int y = 0;
+    if (sscanf(keyword.c_str(), "%dx%d", &x, &y) == 2 && x > 0 && y > 0)
+    {
+        resolution.x = x;
+        resolution.y = y;
+        return true;
+    }
+    if (sscanf(keyword.c_str(), "%d", &x) == 1 && x > 0)
+    {
+        resolution.x = x;
+        resolution.y = x;
+        return true;
+    }
+    return false;
+}
+
+/** Appends a resolution unless the same pair is already listed. */
+void appendUniqueResolution(std::vector<Resolution> &values, const Resolution &resolution)
+{
+    for (size_t i = 0; i < values.size(); ++i)
+    {
+        if (values[i].x == resolution.x && values[i].y == resolution.y)
+        {
+            return;
+        }
+    }
+    values.push_back(resolution);
 }
 
 /** IPP print-quality values. */
@@ -1199,6 +1295,8 @@ public:
     virtual std::string getDefaultPrinterName(PrinterName &printerName);
     virtual std::string getOnePrinter(const PrinterName &name, PrinterInfo &printer);
     virtual std::string getPrinterDevMode(const PrinterName &name, PrinterDevMode &devMode);
+    virtual std::string getPrinterCapabilities(const PrinterName &name,
+                                               PrinterCapabilities &capabilities);
     virtual std::string getPrinterDriverOptions(const PrinterName &name,
                                                 std::map<std::string, std::map<std::string, bool> > &options);
     virtual std::string getJobs(const PrinterName &name, bool includeCompleted,
@@ -1567,6 +1665,242 @@ std::string PosixPrinterManager::getPrinterDevMode(const PrinterName &name, Prin
     if (!anything)
     {
         return "printer has no default configuration (no PPD and no IPP defaults): " + queue;
+    }
+    return std::string();
+}
+
+/**
+ * What the queue can do, as opposed to how it is configured.
+ *
+ * A queue configured with a PPD publishes its abilities there: the choices of
+ * *PageSize, *InputSlot, *MediaType, *Duplex, *Resolution and *ColorDevice are
+ * exactly what the driver accepts, so they are read from the same PPD
+ * getPrinterDevMode uses (the marked default is irrelevant here).
+ *
+ * A raw queue has no PPD; CUPS still publishes what the printer itself reports
+ * as IPP attributes (media-supported, sides-supported...), which is the
+ * fallback. Both paths normalise to the vocabulary of PrinterDevMode, so
+ * "two-sided-long-edge" reads VERTICAL and "iso_a4_210x297mm" reads A4.
+ *
+ * A queue that reports nothing yields empty lists, never an error: only a
+ * missing queue or a dead spooler is a failure.
+ */
+std::string PosixPrinterManager::getPrinterCapabilities(const PrinterName &name,
+                                                        PrinterCapabilities &capabilities)
+{
+    if (name.empty())
+    {
+        return "printer name required";
+    }
+
+    std::string queue = queueName(name);
+    const std::string instance = instanceName(name);
+    NamedDest dest(cupsGetNamedDest(CUPS_HTTP_DEFAULT, queue.c_str(),
+                                    instance.empty() ? NULL : instance.c_str()));
+    if (dest.dest == NULL)
+    {
+        return "printer not found: " + name + " (" + cupsLastErrorString() + ")";
+    }
+
+    // Every device can print one sided and in grey; the other values are only
+    // reported when the queue says it supports them.
+    appendUnique(capabilities.duplexModes, duplexToString(SIMPLEX));
+    appendUnique(capabilities.colorModes, "MONOCHROME");
+    capabilities.pageRanges = true; // page-ranges is an IPP job attribute
+
+    PpdFile ppd;
+    const char *ppdPath = cupsGetPPD2(CUPS_HTTP_DEFAULT, queue.c_str());
+    if (ppdPath != NULL)
+    {
+        ppd.filename = ppdPath;
+        ppd.value = ppdOpenFile(ppdPath);
+    }
+
+    if (ppd.value != NULL)
+    {
+        ppdMarkDefaults(ppd.value);
+        cupsMarkOptions(ppd.value, dest.dest->num_options, dest.dest->options);
+
+        ppd_option_t *option = ppdFindOption(ppd.value, "PageSize");
+        if (option != NULL)
+        {
+            for (int i = 0; i < option->num_choices; ++i)
+            {
+                appendUnique(capabilities.raw["PageSize"], option->choices[i].choice);
+                appendUnique(capabilities.paperSizes, paperSizeName(option->choices[i].choice));
+            }
+        }
+
+        option = ppdFindOption(ppd.value, "InputSlot");
+        if (option != NULL)
+        {
+            for (int i = 0; i < option->num_choices; ++i)
+            {
+                appendUnique(capabilities.raw["InputSlot"], option->choices[i].choice);
+                appendUnique(capabilities.inputSlots, mediaSourceName(option->choices[i].choice));
+            }
+        }
+
+        option = ppdFindOption(ppd.value, "MediaType");
+        if (option != NULL)
+        {
+            for (int i = 0; i < option->num_choices; ++i)
+            {
+                appendUnique(capabilities.raw["MediaType"], option->choices[i].choice);
+                appendUnique(capabilities.mediaTypes, option->choices[i].choice);
+            }
+        }
+
+        option = ppdFindOption(ppd.value, "Duplex");
+        if (option != NULL)
+        {
+            for (int i = 0; i < option->num_choices; ++i)
+            {
+                appendUnique(capabilities.raw["Duplex"], option->choices[i].choice);
+                Duplex mode;
+                if (duplexFromPpdChoice(option->choices[i].choice, mode))
+                {
+                    appendUnique(capabilities.duplexModes, duplexToString(mode));
+                }
+            }
+        }
+
+        option = ppdFindOption(ppd.value, "ColorModel");
+        if (option != NULL)
+        {
+            for (int i = 0; i < option->num_choices; ++i)
+            {
+                const std::string choice = option->choices[i].choice;
+                appendUnique(capabilities.raw["ColorModel"], choice);
+                const bool monochrome = choice == "Gray" || choice == "Black" ||
+                                        toLowerAscii(choice).find("gray") != std::string::npos;
+                appendUnique(capabilities.colorModes, monochrome ? "MONOCHROME" : "COLOR");
+            }
+        }
+        // *ColorDevice is the PPD level answer; ColorModel may only offer grey.
+        if (ppd.value->color_device != 0)
+        {
+            appendUnique(capabilities.colorModes, "COLOR");
+        }
+
+        option = ppdFindOption(ppd.value, "Resolution");
+        if (option != NULL)
+        {
+            for (int i = 0; i < option->num_choices; ++i)
+            {
+                appendUnique(capabilities.raw["Resolution"], option->choices[i].choice);
+                Resolution resolution;
+                if (resolutionFromKeyword(option->choices[i].choice, resolution))
+                {
+                    appendUniqueResolution(capabilities.resolutions, resolution);
+                }
+            }
+        }
+
+        return std::string();
+    }
+
+    // A raw queue: ask CUPS which values the printer accepts.
+    IppClient client;
+    if (!client.connected())
+    {
+        return client.connectionError();
+    }
+
+    ipp_t *request = ippNewRequest(IPP_OP_GET_PRINTER_ATTRIBUTES);
+    std::string uri = printerUri(queue);
+    ippAddString(request, IPP_TAG_OPERATION, IPP_TAG_URI, "printer-uri", NULL, uri.c_str());
+    const char *requested[] = {"media-supported", "media-type-supported",
+                               "media-source-supported", "sides-supported",
+                               "print-color-mode-supported", "printer-resolution-supported"};
+    ippAddStrings(request, IPP_TAG_OPERATION, IPP_TAG_KEYWORD, "requested-attributes",
+                  static_cast<int>(sizeof(requested) / sizeof(requested[0])), NULL, requested);
+
+    std::string error;
+    ipp_t *response = client.send(request, "/printers/" + queue, error);
+    if (response == NULL)
+    {
+        return error;
+    }
+    IppMessage message(response);
+
+    for (ipp_attribute_t *attribute = ippFirstAttribute(response); attribute != NULL;
+         attribute = ippNextAttribute(response))
+    {
+        if (ippGetGroupTag(attribute) != IPP_TAG_PRINTER)
+        {
+            continue;
+        }
+        const char *rawName = ippGetName(attribute);
+        const std::string attributeName = rawName != NULL ? rawName : "";
+
+        if (attributeName == "media-supported")
+        {
+            const std::vector<std::string> values = attributeStrings(attribute);
+            for (size_t i = 0; i < values.size(); ++i)
+            {
+                appendUnique(capabilities.raw["media-supported"], values[i]);
+                appendUnique(capabilities.paperSizes, paperSizeName(values[i]));
+            }
+        }
+        else if (attributeName == "media-type-supported")
+        {
+            const std::vector<std::string> values = attributeStrings(attribute);
+            for (size_t i = 0; i < values.size(); ++i)
+            {
+                appendUnique(capabilities.raw["media-type-supported"], values[i]);
+                appendUnique(capabilities.mediaTypes, values[i]);
+            }
+        }
+        else if (attributeName == "media-source-supported")
+        {
+            const std::vector<std::string> values = attributeStrings(attribute);
+            for (size_t i = 0; i < values.size(); ++i)
+            {
+                appendUnique(capabilities.raw["media-source-supported"], values[i]);
+                appendUnique(capabilities.inputSlots, mediaSourceName(values[i]));
+            }
+        }
+        else if (attributeName == "sides-supported")
+        {
+            const std::vector<std::string> values = attributeStrings(attribute);
+            for (size_t i = 0; i < values.size(); ++i)
+            {
+                appendUnique(capabilities.raw["sides-supported"], values[i]);
+                Duplex mode;
+                if (duplexFromSides(values[i], mode))
+                {
+                    appendUnique(capabilities.duplexModes, duplexToString(mode));
+                }
+            }
+        }
+        else if (attributeName == "print-color-mode-supported")
+        {
+            const std::vector<std::string> values = attributeStrings(attribute);
+            for (size_t i = 0; i < values.size(); ++i)
+            {
+                const std::string mode = toLowerAscii(values[i]);
+                appendUnique(capabilities.raw["print-color-mode-supported"], values[i]);
+                appendUnique(capabilities.colorModes,
+                             (mode == "monochrome" || mode == "mono") ? "MONOCHROME" : "COLOR");
+            }
+        }
+        else if (attributeName == "printer-resolution-supported")
+        {
+            const int count = ippGetCount(attribute);
+            for (int i = 0; i < count; ++i)
+            {
+                int y = 0;
+                ipp_res_t units = IPP_RES_PER_INCH;
+                Resolution resolution;
+                resolution.x = ippGetResolution(attribute, i, &y, &units);
+                resolution.y = y;
+                if (resolution.x > 0 && resolution.y > 0)
+                {
+                    appendUniqueResolution(capabilities.resolutions, resolution);
+                }
+            }
+        }
     }
     return std::string();
 }

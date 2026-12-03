@@ -184,6 +184,46 @@ async function main() {
   const driverOptions = printing.getPrinterDriverOptions(testPrinter);
   ok('getPrinterDriverOptions() returns an object', typeof driverOptions === 'object');
 
+  /* ---------------------------------------------------------------- */
+  /* printer capabilities                                             */
+  /* ---------------------------------------------------------------- */
+
+  const capabilities = printing.getPrinterCapabilities(testPrinter);
+  console.log('       capabilities ' + JSON.stringify(capabilities));
+  ok('getPrinterCapabilities() returns an object', typeof capabilities === 'object');
+  // The shape is the contract: every field present, every list an array of
+  // strings (empty when the queue does not report that capability).
+  for (const field of ['paperSizes', 'mediaTypes', 'inputSlots', 'duplexModes', 'colorModes']) {
+    ok(field + ' is an array of strings',
+       Array.isArray(capabilities[field]) &&
+         capabilities[field].every((value) => typeof value === 'string' && value.length > 0));
+  }
+  ok('resolutions is an array of {x,y} pairs',
+     Array.isArray(capabilities.resolutions) &&
+       capabilities.resolutions.every(
+         (entry) => Number.isInteger(entry.x) && Number.isInteger(entry.y) && entry.x > 0
+       ));
+  ok('pageRanges is a boolean', typeof capabilities.pageRanges === 'boolean');
+  ok('raw is an object', typeof capabilities.raw === 'object' && capabilities.raw !== null);
+  // One sided printing and grey are things every device can do.
+  ok('duplexModes always lists SIMPLEX', capabilities.duplexModes.includes('SIMPLEX'));
+  ok('colorModes always lists MONOCHROME', capabilities.colorModes.includes('MONOCHROME'));
+  ok(
+    'duplexModes only uses the documented values',
+    capabilities.duplexModes.every((mode) => ['SIMPLEX', 'VERTICAL', 'HORIZONTAL'].includes(mode))
+  );
+  ok(
+    'colorModes only uses the documented values',
+    capabilities.colorModes.every((mode) => ['MONOCHROME', 'COLOR'].includes(mode))
+  );
+  // Host queues usually report nothing here; a queue that does must answer.
+  if (capabilities.mediaTypes.length > 0) {
+    console.log('       media types: ' + capabilities.mediaTypes.join(', '));
+  }
+  if (capabilities.inputSlots.length > 0) {
+    console.log('       input slots: ' + capabilities.inputSlots.join(', '));
+  }
+
   if (ppdPrinter) {
     // This queue is configured with a PPD, so every default comes from it:
     // PageSize A4, Duplex long edge and cupsPrintQuality High are set by the
@@ -216,6 +256,34 @@ async function main() {
       ppdOptions.cupsPrintQuality &&
         ppdOptions.cupsPrintQuality.High === true &&
         ppdOptions.cupsPrintQuality.Normal === false
+    );
+
+    // The same queue reports what it can do, read from the PPD choices.
+    const ppdCapabilities = printing.getPrinterCapabilities(ppdPrinter);
+    console.log('       ppd capabilities ' + JSON.stringify(ppdCapabilities));
+    ok('the PPD capabilities list A4', ppdCapabilities.paperSizes.includes('A4'));
+    ok(
+      'the PPD capabilities list the other page sizes',
+      ['A5', 'LETTER', 'LEGAL'].every((size) => ppdCapabilities.paperSizes.includes(size))
+    );
+    ok(
+      'the PPD capabilities include long edge duplex',
+      ppdCapabilities.duplexModes.includes('VERTICAL') &&
+        ppdCapabilities.duplexModes.includes('HORIZONTAL')
+    );
+    ok('the PPD capabilities list the trays', ppdCapabilities.inputSlots.includes('Tray 1'));
+    ok('the PPD capabilities list the media types', ppdCapabilities.mediaTypes.includes('Glossy'));
+    ok(
+      'the PPD capabilities list the resolutions',
+      ppdCapabilities.resolutions.some((entry) => entry.x === 600 && entry.y === 600)
+    );
+    ok('the PPD capabilities list the colour modes', ppdCapabilities.colorModes.includes('COLOR'));
+    equal('the PPD capabilities report page range support', ppdCapabilities.pageRanges, true);
+    ok(
+      'the raw capabilities keep the PPD keywords',
+      Array.isArray(ppdCapabilities.raw.PageSize) &&
+        ppdCapabilities.raw.PageSize.includes('A4') &&
+        ppdCapabilities.raw.Duplex.includes('DuplexNoTumble')
     );
   } else {
     console.log('no PRINTING_TEST_PPD_PRINTER set: PPD checks skipped');
@@ -426,6 +494,84 @@ async function main() {
     console.log('  ok   unknown job commands are reported as errors');
   } else {
     console.log('no PRINTING_TEST_HELD_PRINTER set: job control checks skipped');
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* watching jobs                                                    */
+  /* ---------------------------------------------------------------- */
+
+  // A watch can only report a job that stays in the listing between two polls,
+  // so this block runs against a paused queue: the job is queued and held there
+  // instead of being rendered before the first poll. Pausing is an
+  // administrative operation, and the same permission refusal that skips the
+  // queue administration block below makes this block skip too.
+  let canWatch = true;
+  try {
+    printing.pauseQueue(testPrinter);
+  } catch (error) {
+    if (!/cannot administer|queue administration requires/.test(error.message)) {
+      throw error;
+    }
+    canWatch = false;
+    console.log('SKIPPED job watching: ' + error.message);
+  }
+
+  if (canWatch) {
+    const events = [];
+    const handle = printing.watchJobs(testPrinter, (event) => events.push(event), { intervalMs: 100 });
+    ok('watchJobs() returns a handle with a stop() method', typeof handle.stop === 'function');
+
+    let watchJobId = 0;
+    try {
+      watchJobId = printing.printDirect(
+        Buffer.from('watch probe\n'),
+        testPrinter,
+        'node-printing watch probe',
+        'RAW'
+      );
+      ok('a job queued while watching gets an id', Number.isInteger(watchJobId) && watchJobId > 0);
+
+      const added = await waitFor('the watch reports the new job as added', () => {
+        return events.find((event) => event.type === 'added' && event.job.id === watchJobId) || false;
+      }, 8000);
+      equal('the added event belongs to the watched queue', added.job.printerName, testPrinter);
+      equal('an added job carries no previous snapshot', added.previous, null);
+
+      printing.cancelJob(testPrinter, watchJobId);
+
+      // Winspool reports the cancellation by dropping the job from the listing,
+      // while a queue that keeps its history may report a terminal state first:
+      // both are accepted. The watcher polls with includeCompleted=false, so it is
+      // its own listing that decides — CUPS keeps cancelled jobs in the history
+      // for ever, which is why asking getJobs(name, true) here would never agree.
+      const gone = await waitFor('the watch reports the cancelled job', () => {
+        return (
+          events.find(
+            (entry) =>
+              entry.job.id === watchJobId &&
+              (entry.type === 'removed' ||
+                (entry.type === 'changed' &&
+                  ['canceled', 'aborted', 'completed'].includes(entry.job.state)))
+          ) || false
+        );
+      }, 8000);
+      if (gone.type === 'removed') {
+        equal('a removed job is its own previous snapshot', gone.previous.id, watchJobId);
+      } else {
+        ok('the watch reported the cancellation as a state change', gone.previous !== null);
+      }
+
+      handle.stop();
+      handle.stop(); // stopping twice must not throw
+      ok('the watch reported no error events', events.every((event) => event.type !== 'error'));
+    } finally {
+      try {
+        printing.setJob(testPrinter, watchJobId, 'DELETE');
+      } catch (error) {
+        // Already gone: the cancel above did it.
+      }
+      printing.resumeQueue(testPrinter);
+    }
   }
 
   /* ---------------------------------------------------------------- */
