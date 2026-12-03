@@ -43,6 +43,7 @@
 #include <winspool.h>
 #include <wingdi.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -748,6 +749,168 @@ const NameToFlagMap &getMediaTypeMap()
 #undef MEDIA
     };
     return map;
+}
+
+/* ------------------------------------------------------------------ */
+/* device capabilities                                               */
+/* ------------------------------------------------------------------ */
+
+/** Appends `value` unless it is empty or already listed. */
+void appendUnique(std::vector<std::string> &values, const std::string &value)
+{
+    if (value.empty())
+    {
+        return;
+    }
+    if (std::find(values.begin(), values.end(), value) == values.end())
+    {
+        values.push_back(value);
+    }
+}
+
+/** Port argument for DeviceCapabilitiesW: NULL when the queue reports none. */
+const wchar_t *optionalPort(const std::wstring &port)
+{
+    return port.empty() ? NULL : port.c_str();
+}
+
+/** Port of a queue (PRINTER_INFO_2W::pPortName), empty when unknown. */
+std::wstring queuePortName(HANDLE printer)
+{
+    DWORD needed = 0;
+    // The first call is expected to fail: it only reports the buffer size.
+    GetPrinterW(printer, 2, NULL, 0, &needed);
+    if (needed == 0)
+    {
+        return std::wstring();
+    }
+
+    std::vector<BYTE> buffer(needed, 0);
+    if (!GetPrinterW(printer, 2, buffer.data(), needed, &needed))
+    {
+        return std::wstring();
+    }
+    const PRINTER_INFO_2W *info = reinterpret_cast<const PRINTER_INFO_2W *>(buffer.data());
+    return info->pPortName != NULL ? std::wstring(info->pPortName) : std::wstring();
+}
+
+/**
+ * Number of entries of a list capability, 0 when the driver does not report it
+ * (DeviceCapabilitiesW answers -1 for an unsupported capability).
+ */
+int deviceCapabilityCount(const std::wstring &device, const std::wstring &port, WORD capability)
+{
+    const int count = DeviceCapabilitiesW(device.c_str(), optionalPort(port), capability, NULL, NULL);
+    return count > 0 ? count : 0;
+}
+
+/** WORD codes of a list capability (DC_PAPERS, DC_BINS). */
+std::vector<WORD> deviceCapabilityWords(const std::wstring &device, const std::wstring &port,
+                                        WORD capability, int count)
+{
+    std::vector<WORD> values;
+    if (count <= 0)
+    {
+        return values;
+    }
+
+    values.assign(static_cast<size_t>(count), 0);
+    // The Win32 documentation types pOutput as a string pointer even for the
+    // capabilities that copy WORD arrays into it.
+    if (DeviceCapabilitiesW(device.c_str(), optionalPort(port), capability,
+                            reinterpret_cast<LPWSTR>(values.data()), NULL) < 0)
+    {
+        values.clear();
+    }
+    return values;
+}
+
+/**
+ * DWORD values of DC_MEDIATYPES.
+ *
+ * Every DMMEDIA_* constant is a DWORD and the drivers copy them as such (the
+ * Microsoft IPP class driver of an EPSON WF-7830 writes 4 bytes per entry), so a
+ * WORD buffer would be overrun by half its size.
+ */
+std::vector<DWORD> deviceCapabilityDwords(const std::wstring &device, const std::wstring &port,
+                                          WORD capability, int count)
+{
+    std::vector<DWORD> values;
+    if (count <= 0)
+    {
+        return values;
+    }
+
+    values.assign(static_cast<size_t>(count), 0);
+    if (DeviceCapabilitiesW(device.c_str(), optionalPort(port), capability,
+                            reinterpret_cast<LPWSTR>(values.data()), NULL) < 0)
+    {
+        values.clear();
+    }
+    return values;
+}
+
+/**
+ * Strings of a list capability (DC_PAPERNAMES, DC_BINNAMES, DC_MEDIATYPENAMES).
+ * Every entry occupies `width` wchar_t, as the Win32 documentation specifies.
+ */
+std::vector<std::wstring> deviceCapabilityStrings(const std::wstring &device, const std::wstring &port,
+                                                  WORD capability, int count, size_t width)
+{
+    std::vector<std::wstring> values;
+    if (count <= 0)
+    {
+        return values;
+    }
+
+    std::vector<wchar_t> buffer(static_cast<size_t>(count) * width, L'\0');
+    if (DeviceCapabilitiesW(device.c_str(), optionalPort(port), capability, buffer.data(), NULL) < 0)
+    {
+        return values;
+    }
+
+    for (int i = 0; i < count; ++i)
+    {
+        const wchar_t *entry = buffer.data() + static_cast<size_t>(i) * width;
+        std::wstring text(entry, entry + width);
+        const size_t end = text.find(L'\0');
+        if (end != std::wstring::npos)
+        {
+            text.resize(end);
+        }
+        values.push_back(text);
+    }
+    return values;
+}
+
+/** Resolution pairs of DC_ENUMRESOLUTIONS: horizontal and vertical dpi. */
+std::vector<Resolution> deviceCapabilityResolutions(const std::wstring &device, const std::wstring &port,
+                                                    int count)
+{
+    std::vector<Resolution> values;
+    if (count <= 0)
+    {
+        return values;
+    }
+
+    std::vector<LONG> buffer(static_cast<size_t>(count) * 2, 0);
+    if (DeviceCapabilitiesW(device.c_str(), optionalPort(port), DC_ENUMRESOLUTIONS,
+                            reinterpret_cast<LPWSTR>(buffer.data()), NULL) < 0)
+    {
+        return values;
+    }
+
+    for (int i = 0; i < count; ++i)
+    {
+        Resolution resolution;
+        resolution.x = static_cast<int>(buffer[static_cast<size_t>(i) * 2]);
+        resolution.y = static_cast<int>(buffer[static_cast<size_t>(i) * 2 + 1]);
+        if (resolution.x > 0)
+        {
+            values.push_back(resolution);
+        }
+    }
+    return values;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1464,6 +1627,8 @@ public:
     virtual std::string getDefaultPrinterName(PrinterName &printerName);
     virtual std::string getOnePrinter(const PrinterName &name, PrinterInfo &printer);
     virtual std::string getPrinterDevMode(const PrinterName &name, PrinterDevMode &devMode);
+    virtual std::string getPrinterCapabilities(const PrinterName &name,
+                                               PrinterCapabilities &capabilities);
     virtual std::string getPrinterDriverOptions(const PrinterName &name,
                                                 std::map<std::string, std::map<std::string, bool> > &options);
     virtual std::string getJobs(const PrinterName &name, bool includeCompleted,
@@ -1665,6 +1830,125 @@ std::string WinPrinterManager::getPrinterDevMode(const PrinterName &name, Printe
                                                       : devMode.resolutionX;
     }
 
+    return std::string();
+}
+
+/**
+ * What the queue can do, asked from the GDI driver.
+ *
+ * DeviceCapabilitiesW is Winspool's answer to "what can this device do": it
+ * enumerates paper sizes (DC_PAPERS / DC_PAPERNAMES), feed bins (DC_BINS /
+ * DC_BINNAMES), media types (DC_MEDIATYPES / DC_MEDIATYPENAMES) and resolutions
+ * (DC_ENUMRESOLUTIONS), and reports single flags for duplex (DC_DUPLEX) and
+ * colour (DC_COLORDEVICE).
+ *
+ * The codes are translated with the maps getPrinterDevMode uses, so a size reads
+ * "A4" in both places; a size the maps do not know keeps the text of the driver
+ * instead of being dropped. A capability a driver does not report leaves an
+ * empty list: many drivers answer only part of them, which is not an error.
+ *
+ * DC_DUPLEX is one flag with no binding in it. When the driver reports duplex
+ * support both bindings the DEVMODE defines are advertised (DMDUP_VERTICAL and
+ * DMDUP_HORIZONTAL), because that is what a driver reporting duplex accepts.
+ */
+std::string WinPrinterManager::getPrinterCapabilities(const PrinterName &name,
+                                                      PrinterCapabilities &capabilities)
+{
+    std::wstring wideName = utf8ToWide(name);
+    if (wideName.empty())
+    {
+        return "printer name must not be empty";
+    }
+
+    PrinterHandle handle;
+    if (!handle.open(wideName))
+    {
+        DWORD code = GetLastError();
+        return queueOpenError(name, code);
+    }
+
+    const std::wstring port = queuePortName(handle.get());
+
+    const int paperCount = deviceCapabilityCount(wideName, port, DC_PAPERS);
+    const std::vector<WORD> paperCodes =
+        deviceCapabilityWords(wideName, port, DC_PAPERS, paperCount);
+    const std::vector<std::wstring> paperNames =
+        deviceCapabilityStrings(wideName, port, DC_PAPERNAMES, paperCount, 64);
+    for (size_t i = 0; i < paperCodes.size(); ++i)
+    {
+        std::string canonical = nameForCode(static_cast<DWORD>(paperCodes[i]), getPaperSizeMap());
+        if (canonical.empty() && i < paperNames.size())
+        {
+            canonical = wideToUtf8(paperNames[i]); // custom size: keep the driver text
+        }
+        appendUnique(capabilities.paperSizes, canonical);
+    }
+    for (size_t i = 0; i < paperNames.size(); ++i)
+    {
+        appendUnique(capabilities.raw["paperNames"], wideToUtf8(paperNames[i]));
+    }
+
+    const int binCount = deviceCapabilityCount(wideName, port, DC_BINS);
+    const std::vector<WORD> binCodes = deviceCapabilityWords(wideName, port, DC_BINS, binCount);
+    const std::vector<std::wstring> binNames =
+        deviceCapabilityStrings(wideName, port, DC_BINNAMES, binCount, 24);
+    for (size_t i = 0; i < binCodes.size(); ++i)
+    {
+        std::string canonical = nameForCode(static_cast<DWORD>(binCodes[i]), getPaperSourceMap());
+        if (canonical.empty() && i < binNames.size())
+        {
+            canonical = wideToUtf8(binNames[i]); // driver specific tray: keep its name
+        }
+        appendUnique(capabilities.inputSlots, canonical);
+    }
+    for (size_t i = 0; i < binNames.size(); ++i)
+    {
+        appendUnique(capabilities.raw["binNames"], wideToUtf8(binNames[i]));
+    }
+
+#ifdef DC_MEDIATYPENAMES
+    // Vista and later SDKs; drivers older than that answer nothing here. The
+    // codes are DWORDs while the names are 64 character strings.
+    const int mediaCount = deviceCapabilityCount(wideName, port, DC_MEDIATYPES);
+    const std::vector<DWORD> mediaCodes =
+        deviceCapabilityDwords(wideName, port, DC_MEDIATYPES, mediaCount);
+    const std::vector<std::wstring> mediaNames =
+        deviceCapabilityStrings(wideName, port, DC_MEDIATYPENAMES, mediaCount, 64);
+    for (size_t i = 0; i < mediaCodes.size(); ++i)
+    {
+        std::string canonical = nameForCode(static_cast<DWORD>(mediaCodes[i]), getMediaTypeMap());
+        if (canonical.empty() && i < mediaNames.size())
+        {
+            canonical = wideToUtf8(mediaNames[i]);
+        }
+        appendUnique(capabilities.mediaTypes, canonical);
+    }
+    for (size_t i = 0; i < mediaNames.size(); ++i)
+    {
+        appendUnique(capabilities.raw["mediaTypeNames"], wideToUtf8(mediaNames[i]));
+    }
+#endif
+
+    // Duplex and colour are single flags: 1 = supported, 0 = not, -1 = unknown.
+    // One sided printing is always possible, and so is grey on a colour device.
+    appendUnique(capabilities.duplexModes, "SIMPLEX");
+    if (DeviceCapabilitiesW(wideName.c_str(), optionalPort(port), DC_DUPLEX, NULL, NULL) == 1)
+    {
+        appendUnique(capabilities.duplexModes, "VERTICAL");
+        appendUnique(capabilities.duplexModes, "HORIZONTAL");
+    }
+
+    appendUnique(capabilities.colorModes, "MONOCHROME");
+    if (DeviceCapabilitiesW(wideName.c_str(), optionalPort(port), DC_COLORDEVICE, NULL, NULL) == 1)
+    {
+        appendUnique(capabilities.colorModes, "COLOR");
+    }
+
+    const int resolutionCount = deviceCapabilityCount(wideName, port, DC_ENUMRESOLUTIONS);
+    capabilities.resolutions = deviceCapabilityResolutions(wideName, port, resolutionCount);
+
+    // Winspool has no page range for a document (see getSupportedPrintOptions).
+    capabilities.pageRanges = false;
     return std::string();
 }
 

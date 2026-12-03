@@ -329,6 +329,40 @@ Napi::Object devModeToObject(Napi::Env env, const PrinterDevMode &devMode)
     return result;
 }
 
+Napi::Object capabilitiesToObject(Napi::Env env, const PrinterCapabilities &capabilities)
+{
+    Napi::Object result = Napi::Object::New(env);
+    result.Set("paperSizes", toArray(env, capabilities.paperSizes));
+    result.Set("mediaTypes", toArray(env, capabilities.mediaTypes));
+    result.Set("inputSlots", toArray(env, capabilities.inputSlots));
+    result.Set("duplexModes", toArray(env, capabilities.duplexModes));
+    result.Set("colorModes", toArray(env, capabilities.colorModes));
+
+    Napi::Array resolutions = Napi::Array::New(env, capabilities.resolutions.size());
+    for (size_t i = 0; i < capabilities.resolutions.size(); ++i)
+    {
+        Napi::Object resolution = Napi::Object::New(env);
+        resolution.Set("x", Napi::Number::New(env, capabilities.resolutions[i].x));
+        resolution.Set("y", Napi::Number::New(env, capabilities.resolutions[i].y));
+        resolutions.Set(static_cast<uint32_t>(i), resolution);
+    }
+    result.Set("resolutions", resolutions);
+
+    result.Set("pageRanges", Napi::Boolean::New(env, capabilities.pageRanges));
+
+    // The unnormalised lists the platform reported: PPD keywords, IPP values or
+    // the driver strings. Always an object, empty when there is nothing to say.
+    Napi::Object raw = Napi::Object::New(env);
+    for (std::map<std::string, std::vector<std::string> >::const_iterator it =
+             capabilities.raw.begin();
+         it != capabilities.raw.end(); ++it)
+    {
+        raw.Set(it->first, toArray(env, it->second));
+    }
+    result.Set("raw", raw);
+    return result;
+}
+
 /* ------------------------------------------------------------------ */
 /* error plumbing                                                     */
 /* ------------------------------------------------------------------ */
@@ -478,6 +512,25 @@ Napi::Value GetPrinterDevMode(const Napi::CallbackInfo &info)
         return fail(env, error);
     }
     return devModeToObject(env, devMode);
+}
+
+Napi::Value GetPrinterCapabilities(const Napi::CallbackInfo &info)
+{
+    Napi::Env env = info.Env();
+    std::string name;
+    if (!readString(info, 0, "printerName", name, true))
+    {
+        return env.Undefined();
+    }
+
+    std::unique_ptr<PrinterManager> manager = newManager();
+    PrinterCapabilities capabilities;
+    std::string error = manager->getPrinterCapabilities(name, capabilities);
+    if (!error.empty())
+    {
+        return fail(env, error);
+    }
+    return capabilitiesToObject(env, capabilities);
 }
 
 Napi::Value GetPrinterDriverOptions(const Napi::CallbackInfo &info)
@@ -804,6 +857,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
     exports.Set("getDefaultPrinterName", Napi::Function::New(env, GetDefaultPrinterName));
     exports.Set("getPrinter", Napi::Function::New(env, GetPrinter));
     exports.Set("getPrinterDevMode", Napi::Function::New(env, GetPrinterDevMode));
+    exports.Set("getPrinterCapabilities", Napi::Function::New(env, GetPrinterCapabilities));
     exports.Set("getPrinterDriverOptions", Napi::Function::New(env, GetPrinterDriverOptions));
     exports.Set("getJobs", Napi::Function::New(env, GetJobs));
     exports.Set("getJob", Napi::Function::New(env, GetJob));
