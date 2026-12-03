@@ -52,6 +52,11 @@ const testPrinter = process.env.PRINTING_TEST_PRINTER || '';
 const heldPrinter = process.env.PRINTING_TEST_HELD_PRINTER || '';
 const backendFile = process.env.PRINTING_TEST_BACKEND_FILE || '';
 const ppdPrinter = process.env.PRINTING_TEST_PPD_PRINTER || '';
+// A queue whose backend reports what the device received, used for the PDF and
+// layout checks. Only the container sets it: on a real machine there is no way to
+// read the document that reached the device.
+const renderPrinter = process.env.PRINTING_TEST_RENDER_PRINTER || '';
+const renderLog = process.env.PRINTING_TEST_RENDER_LOG || '';
 const verifyJobMetadata = process.env.PRINTING_TEST_VERIFY_JOB_METADATA === '1';
 
 /** What the suite has to undo when it ends, whatever happened in between. */
@@ -93,6 +98,15 @@ function readBackendFile() {
 function readBackendLog() {
   try {
     return fs.readFileSync(backendFile + '.options', 'utf8');
+  } catch (error) {
+    return '';
+  }
+}
+
+/** The record the render backend wrote next to its destination. */
+function readRenderLog() {
+  try {
+    return fs.readFileSync(renderLog + '.options', 'utf8');
   } catch (error) {
     return '';
   }
@@ -658,6 +672,93 @@ if (spoolerError) {
 
         assert.doesNotMatch(record, /sides=/);
         assert.match(record, /^arg_copies=1$/m);
+      });
+    });
+
+    /* -------------------------------------------------------------- */
+    /* PDF documents                                                  */
+    /* -------------------------------------------------------------- */
+
+    describe('a PDF document', () => {
+      // Two things are checked here and they are different:
+      //
+      //  - the library sends the document as application/pdf and the options
+      //    reach the queue (print-color-mode, number-up), which is what the
+      //    library owns and what a caller can rely on;
+      //  - the device receives a *rendered* document, not the PDF bytes, which
+      //    proves the filtered path works at all. The layout itself (4 pages on
+      //    one sheet) is CUPS' pdftopdf, and the e2e script checks that against
+      //    the filter directly, because the chain a queue uses is its own
+      //    business and not every PPD ends in PDF.
+      const reason = 'no PRINTING_TEST_RENDER_PRINTER set';
+
+      const fixture = () => fs.readFileSync(path.join(__dirname, 'fixtures', 'pages-4.pdf'));
+
+      test('the fixture is a four page PDF', (t) => {
+        const bytes = fixture();
+        assert.ok(bytes.subarray(0, 5).toString('latin1').startsWith('%PDF'), 'must be a PDF');
+        assert.match(bytes.toString('latin1'), /\/Count 4/);
+        diag(t, bytes.length + ' bytes');
+      });
+
+      test('printDirect() accepts a PDF and the queue renders it', async (t) => {
+        if (!needs(renderPrinter !== '' && renderLog !== '', reason, t)) {
+          return;
+        }
+        const marker = 'pdf-probe-' + Date.now();
+        const jobId = printing.printDirect(fixture(), renderPrinter, marker, 'PDF', {
+          color: 'MONOCHROME',
+          numberUp: 4,
+        });
+        state.probeJobs.push({ queue: renderPrinter, id: jobId });
+        assert.ok(Number.isInteger(jobId) && jobId > 0, 'the PDF must be accepted');
+
+        const block = await waitFor('the queue ran the PDF job', () => {
+          const text = readRenderLog();
+          const at = text.indexOf('document-name-supplied=' + marker);
+          if (at === -1) {
+            return false;
+          }
+          const start = text.lastIndexOf('--- job ---', at);
+          const next = text.indexOf('--- job ---', at + 1);
+          return text.slice(start, next === -1 ? undefined : next);
+        });
+
+        diag(t, block.split('\n').filter((line) => line).slice(1, 4).join(' | '));
+
+        // The options the caller asked for, resolved by cupsd for this job.
+        assert.match(block, /print-color-mode=monochrome/, 'the colour mode must reach the queue');
+        assert.match(block, /number-up=4/, 'the pages per sheet must reach the queue');
+
+        // The document went through a filter chain (stdin), so what the device
+        // gets is the rendered result, not the PDF that was sent.
+        assert.match(block, /^document=stdin$/m, 'a filtered job arrives on stdin');
+        const format = /^format=(\w+)$/m.exec(block);
+        assert.ok(format, 'the backend must report the format it received');
+        assert.notEqual(format[1], 'pdf', 'the device must not receive the source PDF');
+        const bytes = Number(/^bytes=(\d+)$/m.exec(block)[1]);
+        assert.ok(bytes > fixture().length, 'a rendered document is bigger than the PDF');
+      });
+
+      test('a PDF job keeps the queue defaults when no option is given', async (t) => {
+        if (!needs(renderPrinter !== '' && renderLog !== '', reason, t)) {
+          return;
+        }
+        const marker = 'pdf-plain-' + Date.now();
+        const jobId = printing.printDirect(fixture(), renderPrinter, marker, 'PDF');
+        state.probeJobs.push({ queue: renderPrinter, id: jobId });
+
+        const block = await waitFor('the plain PDF job ran', () => {
+          const text = readRenderLog();
+          const at = text.indexOf('document-name-supplied=' + marker);
+          if (at === -1) {
+            return false;
+          }
+          const start = text.lastIndexOf('--- job ---', at);
+          const next = text.indexOf('--- job ---', at + 1);
+          return text.slice(start, next === -1 ? undefined : next);
+        });
+        assert.doesNotMatch(block, /number-up=/, 'no layout must be requested');
       });
     });
 

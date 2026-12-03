@@ -412,6 +412,8 @@ const jobId = printing.printFile('report.pdf', 'report', 'office', 'PDF', {
 | `orientation` | `'PORTRAIT'`, `'LANDSCAPE'` | |
 | `pageRange` | `'1-3,7'` | CUPS only; Winspool has no page range for a document. |
 | `collate` | `true` / `false` | |
+| `color` | `'COLOR'`, `'MONOCHROME'` | `GRAY`/`GREY`/`BW` accepted as aliases of `MONOCHROME`. |
+| `numberUp` | `1`, `2`, `4`, `6`, `9`, `16` | Pages per sheet. CUPS only: Winspool has no page layout. |
 
 The names are the ones `getPrinterDevMode()` reports, so a value read from the
 queue can be passed straight back:
@@ -434,29 +436,71 @@ accepts.
 
 **CUPS** sends them as IPP attributes (`copies`, `sides`, `media`,
 `media-type`, `orientation-requested`, `page-ranges`,
-`multiple-document-handling`). CUPS validates them against the PPD of the queue
-and refuses the job when the printer does not support one of them, so a bad
-combination fails loudly instead of printing something else.
+`multiple-document-handling`, `print-color-mode`, `number-up`). CUPS validates
+them against the PPD of the queue and refuses the job when the printer does not
+support one of them, so a bad combination fails loudly instead of printing
+something else.
 
 **Windows** reads the DEVMODE of the queue, writes the requested fields into a
-copy of it, lets the driver merge both, and passes the result to `OpenPrinterW`
-through `PRINTER_DEFAULTS` — the structure Microsoft documents as the device
-mode `StartDocPrinter` uses for the document. Nothing global is touched: the
-queue defaults are the same after the call, and the job's own DEVMODE (visible
-in `JOB_INFO_2.pDevMode`) carries the overrides only for that job.
+copy of it (`DM_COLOR` for `color`), lets the driver merge both, and passes the
+result to `OpenPrinterW` through `PRINTER_DEFAULTS` — the structure Microsoft
+documents as the device mode `StartDocPrinter` uses for the document. Nothing
+global is touched: the queue defaults are the same after the call, and the job's
+own DEVMODE (visible in `JOB_INFO_2.pDevMode`) carries the overrides only for
+that job.
 
 Two Winspool limits are worth knowing, and both are reported as errors rather
 than ignored:
 
 - **A `RAW` document ignores the DEVMODE.** Microsoft documents this, so
-  `duplex`, `paperSize`, `mediaType`, `orientation` and `collate` are refused
-  for `type: 'RAW'`; use a driver rendered type (`XPS_PASS` is the one most
-  drivers accept) or change the queue defaults. `copies` does work for RAW:
+  `duplex`, `paperSize`, `mediaType`, `orientation`, `collate` and `color` are
+  refused for `type: 'RAW'`; use a driver rendered type (`XPS_PASS` is the one
+  most drivers accept) or change the queue defaults. `copies` does work for RAW:
   the stream is written once per copy.
 - **The data type has to be one the driver knows.** Several drivers accept only
   `RAW` and `XPS_PASS` and answer `ERROR_INVALID_DATATYPE` (1804) for `TEXT` or
   `PDF`. `getSupportedPrintFormats()` lists the platform's formats, not the
   driver's.
+
+### Printing PDFs
+
+Whether a PDF can be printed at all depends on the platform, not on this
+library, and the difference is worth knowing before building on it.
+
+**Linux and macOS print PDFs.** CUPS ships its own filters (`pdftopdf`,
+`pdftoraster`, `pdftops` with `cups-filters` and Ghostscript), so sending
+`type: 'PDF'` is enough: cupsd converts the document to whatever the queue
+needs. The same filters are what implement `numberUp`: `pdftopdf` rearranges the
+pages into a grid before the driver sees them, so four pages asked with
+`numberUp: 4` reach the device as one sheet. The end to end test checks exactly
+that against the filter cupsd runs, not against a mock:
+
+```
+number-up=1: 4 pages -> 4 page(s)
+number-up=2: 4 pages -> 2 page(s)
+number-up=4: 4 pages -> 1 page(s)
+```
+
+**Windows does not.** Winspool has no PDF renderer and this library passes the
+bytes through: whoever has to understand the file is the printer driver. In
+practice no driver accepts the `PDF` data type — the Epson, PDF-printer and
+Office drivers installed here all answer `ERROR_INVALID_DATATYPE` (1804) — so a
+call with `type: 'PDF'` fails with the driver's message instead of silently
+printing nothing. To print a PDF on Windows you need something that renders it:
+send it to a queue whose driver accepts `PDF` (some PostScript drivers do), or
+render it yourself and send the result as `RAW`.
+
+The same split applies to the options:
+
+| Option | CUPS | Windows |
+| --- | --- | --- |
+| `copies`, `duplex`, `paperSize`, `mediaType`, `orientation`, `collate` | yes | yes, except for `RAW` documents |
+| `color` | `print-color-mode` | `DM_COLOR` in the job DEVMODE |
+| `numberUp` | yes, by `pdftopdf` | **no**: Winspool has no page layout |
+| `pageRange` | yes | **no**: no page range for a document |
+
+Both unsupported cases fail with an error that names the option, so a caller
+never believes four pages per sheet were applied when they were not.
 
 ## Printer capabilities
 
@@ -500,7 +544,7 @@ Notes:
 
 - **Empty lists are normal.** A capability the queue does not report arrives as
   an empty array, never as an error: only a missing queue or a dead spooler
-  throws. Text-only queues (Microsoft Print to PDF, OneNote) report paper sizes
+  throws. Text-only queues (such as Microsoft Print to PDF) report paper sizes
   and resolutions but no trays and no media types.
 - **`SIMPLEX` and `MONOCHROME` are always there**: every device can print one
   sided, and every device can print in grey. `VERTICAL`/`HORIZONTAL` and `COLOR`

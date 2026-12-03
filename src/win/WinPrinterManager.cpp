@@ -1530,6 +1530,14 @@ std::string buildJobDevMode(const std::string &name, HANDLE printer, const std::
         wanted.dmCollate = options.collate > 0 ? DMCOLLATE_TRUE : DMCOLLATE_FALSE;
         wanted.dmFields |= DM_COLLATE;
     }
+    if (!options.color.empty())
+    {
+        // The driver reports what it can do through DC_COLORDEVICE; asking for
+        // colour on a device that only prints grey is left to the driver, which
+        // either ignores the flag or refuses the DEVMODE.
+        wanted.dmColor = options.color == "COLOR" ? DMCOLOR_COLOR : DMCOLOR_MONOCHROME;
+        wanted.dmFields |= DM_COLOR;
+    }
 
     devMode = allocateStructures<DEVMODEW>(static_cast<DWORD>(size));
     if (DocumentPropertiesW(NULL, printer, const_cast<LPWSTR>(wideName.c_str()), devMode.data(),
@@ -1571,6 +1579,15 @@ std::string prepareJobDevMode(const std::string &name, const std::wstring &wideN
                "document, so split it before printing (or print through CUPS)";
     }
 
+    if (options.numberUp != 0)
+    {
+        // Winspool has no page layout at all: the driver wraps every page during
+        // GDI rendering, and nothing in a print job can rearrange finished pages.
+        return "numberUp is not supported on Windows: the spooler has no page layout, so the "
+               "pages cannot be rearranged into a grid. Use a queue driver that offers n-up, "
+               "or merge the pages into one page yourself before printing";
+    }
+
     if (upperType == "RAW")
     {
         std::string unsupported;
@@ -1582,7 +1599,8 @@ std::string prepareJobDevMode(const std::string &name, const std::wstring &wideN
                       {"paperSize", !options.paperSize.empty()},
                       {"mediaType", !options.mediaType.empty()},
                       {"orientation", !options.orientation.empty()},
-                      {"collate", options.collate >= 0}};
+                      {"collate", options.collate >= 0},
+                      {"color", !options.color.empty()}};
         for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
         {
             if (fields[i].set)
@@ -2528,6 +2546,7 @@ std::vector<std::string> WinPrinterManager::getSupportedPrintOptions()
     options.push_back("mediaType");
     options.push_back("orientation");
     options.push_back("collate");
+    options.push_back("color");
     return options;
 }
 

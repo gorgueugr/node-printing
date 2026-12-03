@@ -109,6 +109,29 @@ bool readOptionString(Napi::Object options, const char *key, std::string &out,
     return true;
 }
 
+/** Reads a numeric property that accepts a number, only when it is present. */
+bool readOptionNumber(Napi::Object options, const char *key, int &out, std::string &error)
+{
+    if (!options.Has(key) || options.Get(key).IsUndefined() || options.Get(key).IsNull())
+    {
+        return true;
+    }
+    Napi::Value value = options.Get(key);
+    if (!value.IsNumber())
+    {
+        error = std::string("printOptions.") + key + " must be a number";
+        return false;
+    }
+    const double number = value.As<Napi::Number>().DoubleValue();
+    if (number < 0 || number != static_cast<int>(number))
+    {
+        error = std::string("printOptions.") + key + " must be a whole number";
+        return false;
+    }
+    out = static_cast<int>(number);
+    return true;
+}
+
 /**
  * Reads the optional per job options object.
  *
@@ -137,7 +160,9 @@ bool readPrintOptions(const Napi::CallbackInfo &info, size_t index, PrintOptions
         !readOptionString(options, "paperSize", out.paperSize, error) ||
         !readOptionString(options, "mediaType", out.mediaType, error) ||
         !readOptionString(options, "orientation", out.orientation, error) ||
-        !readOptionString(options, "pageRange", out.pageRange, error))
+        !readOptionString(options, "pageRange", out.pageRange, error) ||
+        !readOptionString(options, "color", out.color, error) ||
+        !readOptionNumber(options, "numberUp", out.numberUp, error))
     {
         return false;
     }
@@ -164,8 +189,9 @@ bool readPrintOptions(const Napi::CallbackInfo &info, size_t index, PrintOptions
         out.collate = collate.As<Napi::Boolean>().Value() ? 1 : 0;
     }
 
-    static const char *known[] = {"copies",      "duplex", "paperSize", "mediaType",
-                                  "orientation", "pageRange", "collate"};
+    static const char *known[] = {"copies",      "duplex",     "paperSize", "mediaType",
+                                  "orientation", "pageRange",  "collate",   "color",
+                                  "numberUp"};
     Napi::Array keys = options.GetPropertyNames();
     for (uint32_t i = 0; i < keys.Length(); ++i)
     {

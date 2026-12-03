@@ -4,6 +4,40 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-03
+
+### Added
+
+- `color` in `PrintOptions`: `COLOR` or `MONOCHROME` (plus the `GRAY`, `GREY`
+  and `BW` aliases), for a single job. On CUPS it travels as the IPP
+  `print-color-mode` attribute and reaches the driver as `ColorModel`; on Windows
+  it is `DM_COLOR` in the job DEVMODE, so the queue keeps its own setting.
+- `numberUp` in `PrintOptions`: 1, 2, 4, 6, 9 or 16 pages per sheet. Implemented
+  by CUPS' own `pdftopdf` filter, which rearranges the pages before the driver
+  sees them, so it works on any queue with a filter chain.
+- README: "Printing PDFs" explains what each platform really does, with the
+  measured page counts of `pdftopdf` and the option matrix.
+
+### Changed
+
+- Windows reports `numberUp` as unsupported with an error that names it, instead
+  of printing one page per sheet and pretending the layout was applied: Winspool
+  has no page layout at all.
+- A `RAW` document on Windows also refuses `color`, for the same reason it
+  refuses the other DEVMODE options.
+
+### Fixed
+
+- The end to end probe backend could not receive a filtered document: CUPS hands
+  those over on **standard input**, not as the sixth argument, so every job that
+  went through a filter chain ended with "job file not readable" and the suite
+  could only ever test `RAW` documents. The probe now reads both ways and reports
+  how the document arrived.
+- The suite therefore tests real PDFs now: a four page fixture is sent as
+  `application/pdf`, the queue is checked to receive it rendered (not the source
+  bytes) with `number-up` and `print-color-mode` resolved, and the e2e script
+  asserts against `pdftopdf` that 2-up and 4-up really produce fewer pages.
+
 ## [2.3.1] - 2026-12-03
 
 ### Changed

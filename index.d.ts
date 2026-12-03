@@ -198,6 +198,22 @@ export interface PrintOptions {
   /** CUPS only: pages and ranges, e.g. "1-3,7". */
   pageRange?: string;
   collate?: boolean;
+  /**
+   * Colour mode. On CUPS it travels as `print-color-mode` (and reaches the
+   * driver as `ColorModel`); on Windows it is `DM_COLOR` in the job DEVMODE.
+   * `GRAY`/`GREY`/`BW` are accepted as aliases of `MONOCHROME`.
+   */
+  color?: 'COLOR' | 'MONOCHROME' | 'GRAY' | 'GREY' | 'BW';
+  /**
+   * Pages per sheet. Implemented by CUPS' own `pdftopdf` filter, which
+   * rearranges the pages before the driver sees them, so it works for any queue
+   * that goes through a filter chain.
+   *
+   * Not available on Windows: Winspool has no page layout at all, so the call
+   * fails with an error naming `numberUp` instead of printing one page per sheet
+   * and pretending it worked.
+   */
+  numberUp?: 1 | 2 | 4 | 6 | 9 | 16;
 }
 
 /** Every print queue of the system. */
