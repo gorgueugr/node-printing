@@ -254,6 +254,84 @@ async function main() {
     Array.isArray(allJobs) && allJobs.some((entry) => entry.id === jobId)
   );
 
+  /* ---------------------------------------------------------------- */
+  /* per job print options                                            */
+  /* ---------------------------------------------------------------- */
+
+  // The CUPS backend receives the resolved attributes as "key=value" pairs and
+  // the copy count as its fourth argument, so the queue output is the proof that
+  // the options travelled from the library through IPP to the device.
+  const supportsOptions = printing.getSupportedPrintOptions();
+  ok('getSupportedPrintOptions() lists copies and duplex',
+     supportsOptions.includes('copies') && supportsOptions.includes('duplex'));
+
+  if (backendFile && supportsOptions.includes('pageRange')) {
+    const optionsLog = backendFile + '.options';
+    const marker = 'options-probe-' + Date.now();
+
+    const optionsJob = printing.printDirect(Buffer.from(marker + '\n'), testPrinter, marker, 'RAW', {
+      copies: 2,
+      duplex: 'HORIZONTAL',
+      paperSize: 'A5',
+      mediaType: 'Plain',
+      orientation: 'LANDSCAPE',
+      pageRange: '1-2',
+      collate: true,
+    });
+    ok('printDirect() accepts a full option set', Number.isInteger(optionsJob) && optionsJob > 0);
+
+    const record = await waitFor('the queue ran with the requested attributes', () => {
+      let text = '';
+      try {
+        text = fs.readFileSync(optionsLog, 'utf8');
+      } catch (error) {
+        return false;
+      }
+      const at = text.indexOf('document-name-supplied=' + marker);
+      if (at === -1) {
+        return false;
+      }
+      const start = text.lastIndexOf('--- job ---', at);
+      return start === -1 ? false : text.slice(start, text.indexOf('--- job ---', at + 1) === -1 ? undefined : text.indexOf('--- job ---', at + 1));
+    });
+
+    ok('the copy count reached the queue', /^arg_copies=2$/m.test(record));
+    equal('the duplex mode reached the queue', /sides=two-sided-short-edge/.test(record), true);
+    equal('the paper size reached the queue', /media=A5/.test(record), true);
+    equal('the media type reached the queue', /media-type=Plain/.test(record), true);
+    equal('the orientation reached the queue', /orientation-requested=4/.test(record), true);
+    equal('the page range reached the queue', /page-ranges=1-2/.test(record), true);
+    equal(
+      'the collation reached the queue',
+      /multiple-document-handling=separate-documents-collated-copies/.test(record),
+      true
+    );
+
+    // A job without options must not inherit any of them.
+    const plainMarker = 'options-plain-' + Date.now();
+    printing.printDirect(Buffer.from(plainMarker + '\n'), testPrinter, plainMarker, 'RAW');
+    const plainRecord = await waitFor('the plain job ran without attributes', () => {
+      let text = '';
+      try {
+        text = fs.readFileSync(optionsLog, 'utf8');
+      } catch (error) {
+        return false;
+      }
+      const at = text.indexOf('document-name-supplied=' + plainMarker);
+      if (at === -1) {
+        return false;
+      }
+      const start = text.lastIndexOf('--- job ---', at);
+      return start === -1 ? false : text.slice(start, at + 80);
+    });
+    equal('a job without options sets no sides', /sides=/.test(plainRecord), false);
+    equal('a job without options prints one copy', /^arg_copies=1$/m.test(plainRecord), true);
+  } else if (backendFile) {
+    console.log('no pageRange support on this platform: attribute checks skipped');
+  } else {
+    console.log('no PRINTING_TEST_BACKEND_FILE set: attribute checks skipped');
+  }
+
   assert.throws(
     () => printing.getJob(testPrinter, 987654321),
     /not[- ]found|no such|unknown|does not exist/i,

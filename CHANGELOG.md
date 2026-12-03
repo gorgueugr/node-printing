@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-03
+
+### Added
+
+- Per job print options. `printDirect()`, `printDirectAsync()`, `printFile()`
+  and `printFileAsync()` accept an options object with `copies`, `duplex`,
+  `paperSize`, `mediaType`, `orientation`, `pageRange` and `collate`, which
+  overrides the queue configuration for that job only: CUPS receives them as
+  IPP attributes, Windows merges them into a copy of the queue DEVMODE and
+  passes it to `OpenPrinterW` through `PRINTER_DEFAULTS`. The queue defaults are
+  never modified.
+- `getSupportedPrintOptions()` reports which options the running platform
+  honours (all of them on CUPS, everything except `pageRange` on Windows).
+- Option values are validated before anything is spooled: unknown keys, values
+  out of range and options the platform cannot honour throw an error naming the
+  field instead of printing with the defaults.
+- The layout of the CUPS backend probe is recorded by the end to end suite
+  (`arg_copies` and the resolved `key=value` attributes), so the test proves the
+  options reach the queue, not just that the call returned.
+
+### Changed
+
+- README: new "Per job print options" section documenting the platform caveats
+  (a RAW document ignores the DEVMODE on Windows; several drivers accept only
+  the RAW and XPS_PASS data types).
+
 ## [2.0.0] - 2026-12-02
 
 Complete rewrite of the 1.x addon, which only worked on Windows and returned

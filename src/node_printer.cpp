@@ -86,6 +86,111 @@ bool readBool(const Napi::CallbackInfo &info, size_t index, bool fallback, bool 
     return true;
 }
 
+/** Reads a string property of an options object, if present. */
+bool readOptionString(Napi::Object options, const char *key, std::string &out,
+                      std::string &error)
+{
+    if (!options.Has(key))
+    {
+        return true;
+    }
+    Napi::Value value = options.Get(key);
+    if (value.IsUndefined() || value.IsNull())
+    {
+        out.clear();
+        return true;
+    }
+    if (!value.IsString())
+    {
+        error = std::string("printOptions.") + key + " must be a string";
+        return false;
+    }
+    out = value.As<Napi::String>().Utf8Value();
+    return true;
+}
+
+/**
+ * Reads the optional per job options object.
+ *
+ * Unknown keys are refused: a typo (duplexe, copy) would otherwise be ignored
+ * silently and the document would print with the queue defaults, which is the
+ * worst possible outcome for a printing library.
+ */
+bool readPrintOptions(const Napi::CallbackInfo &info, size_t index, PrintOptions &out,
+                      std::string &error)
+{
+    out = PrintOptions();
+    error.clear();
+
+    if (info.Length() <= index || info[index].IsUndefined() || info[index].IsNull())
+    {
+        return true;
+    }
+    if (!info[index].IsObject() || info[index].IsArray())
+    {
+        error = "printOptions must be an object";
+        return false;
+    }
+
+    Napi::Object options = info[index].As<Napi::Object>();
+    if (!readOptionString(options, "duplex", out.duplex, error) ||
+        !readOptionString(options, "paperSize", out.paperSize, error) ||
+        !readOptionString(options, "mediaType", out.mediaType, error) ||
+        !readOptionString(options, "orientation", out.orientation, error) ||
+        !readOptionString(options, "pageRange", out.pageRange, error))
+    {
+        return false;
+    }
+
+    if (options.Has("copies") && !options.Get("copies").IsUndefined())
+    {
+        Napi::Value copies = options.Get("copies");
+        if (!copies.IsNumber())
+        {
+            error = "printOptions.copies must be a number";
+            return false;
+        }
+        out.copies = copies.As<Napi::Number>().Int32Value();
+    }
+
+    if (options.Has("collate") && !options.Get("collate").IsUndefined())
+    {
+        Napi::Value collate = options.Get("collate");
+        if (!collate.IsBoolean())
+        {
+            error = "printOptions.collate must be a boolean";
+            return false;
+        }
+        out.collate = collate.As<Napi::Boolean>().Value() ? 1 : 0;
+    }
+
+    static const char *known[] = {"copies",      "duplex", "paperSize", "mediaType",
+                                  "orientation", "pageRange", "collate"};
+    Napi::Array keys = options.GetPropertyNames();
+    for (uint32_t i = 0; i < keys.Length(); ++i)
+    {
+        const std::string key = keys.Get(i).As<Napi::String>().Utf8Value();
+        bool accepted = false;
+        for (size_t k = 0; k < sizeof(known) / sizeof(known[0]); ++k)
+        {
+            if (key == known[k])
+            {
+                accepted = true;
+                break;
+            }
+        }
+        if (!accepted)
+        {
+            error = "unknown print option \"" + key +
+                    "\"; accepted options are copies, duplex, paperSize, mediaType, "
+                    "orientation, pageRange, collate";
+            return false;
+        }
+    }
+
+    return true;
+}
+
 /** Reads a string, a Buffer or a TypedArray as raw bytes. */
 bool readData(const Napi::CallbackInfo &info, size_t index, const char *name, std::string &out)
 {
@@ -250,7 +355,8 @@ class PrintWorker : public Napi::AsyncWorker
 public:
     PrintWorker(Napi::Env env, const Napi::Promise::Deferred &deferred, bool fromFile,
                 const std::string &printer, const std::string &docName,
-                const std::string &type, const std::string &payload)
+                const std::string &type, const std::string &payload,
+                const PrintOptions &options)
         : Napi::AsyncWorker(env),
           _deferred(deferred),
           _fromFile(fromFile),
@@ -258,6 +364,7 @@ public:
           _docName(docName),
           _type(type),
           _payload(payload),
+          _options(options),
           _jobId(0)
     {
     }
@@ -265,9 +372,9 @@ public:
     void Execute() override
     {
         std::unique_ptr<PrinterManager> manager = newManager();
-        std::string error = _fromFile
-                                ? manager->printFile(_printer, _docName, _type, _payload, _jobId)
-                                : manager->printDirect(_printer, _docName, _type, _payload, _jobId);
+        std::string error =
+            _fromFile ? manager->printFile(_printer, _docName, _type, _payload, _options, _jobId)
+                      : manager->printDirect(_printer, _docName, _type, _payload, _options, _jobId);
         if (!error.empty())
         {
             SetError(error);
@@ -291,6 +398,7 @@ private:
     std::string _docName;
     std::string _type;
     std::string _payload;
+    PrintOptions _options;
     int _jobId;
 };
 
@@ -493,7 +601,7 @@ Napi::Value SetJob(const Napi::CallbackInfo &info)
     return Napi::Boolean::New(env, done);
 }
 
-/** printDirect(data, printerName, docName, type) */
+/** printDirect(data, printerName, docName, type[, options]) */
 Napi::Value PrintDirect(const Napi::CallbackInfo &info)
 {
     Napi::Env env = info.Env();
@@ -501,16 +609,19 @@ Napi::Value PrintDirect(const Napi::CallbackInfo &info)
     std::string name;
     std::string docName;
     std::string type;
+    PrintOptions options;
+    std::string optionsError;
     if (!readData(info, 0, "data", data) || !readString(info, 1, "printerName", name, true) ||
         !readString(info, 2, "docName", docName, false) ||
-        !readString(info, 3, "type", type, true))
+        !readString(info, 3, "type", type, true) ||
+        !readPrintOptions(info, 4, options, optionsError))
     {
-        return env.Undefined();
+        return optionsError.empty() ? env.Undefined() : fail(env, optionsError);
     }
 
     std::unique_ptr<PrinterManager> manager = newManager();
     int jobId = 0;
-    std::string error = manager->printDirect(name, docName, type, data, jobId);
+    std::string error = manager->printDirect(name, docName, type, data, options, jobId);
     if (!error.empty())
     {
         return fail(env, error);
@@ -518,7 +629,7 @@ Napi::Value PrintDirect(const Napi::CallbackInfo &info)
     return Napi::Number::New(env, jobId);
 }
 
-/** printDirectAsync(data, printerName, docName, type) -> Promise<jobId> */
+/** printDirectAsync(data, printerName, docName, type[, options]) -> Promise<jobId> */
 Napi::Value PrintDirectAsync(const Napi::CallbackInfo &info)
 {
     Napi::Env env = info.Env();
@@ -528,20 +639,30 @@ Napi::Value PrintDirectAsync(const Napi::CallbackInfo &info)
     std::string name;
     std::string docName;
     std::string type;
+    PrintOptions options;
+    std::string optionsError;
     if (!readData(info, 0, "data", data) || !readString(info, 1, "printerName", name, true) ||
         !readString(info, 2, "docName", docName, false) ||
-        !readString(info, 3, "type", type, true))
+        !readString(info, 3, "type", type, true) ||
+        !readPrintOptions(info, 4, options, optionsError))
     {
-        deferred.Reject(env.Undefined());
+        if (optionsError.empty())
+        {
+            deferred.Reject(env.Undefined());
+        }
+        else
+        {
+            deferred.Reject(Napi::Error::New(env, optionsError).Value());
+        }
         return deferred.Promise();
     }
 
-    PrintWorker *worker = new PrintWorker(env, deferred, false, name, docName, type, data);
+    PrintWorker *worker = new PrintWorker(env, deferred, false, name, docName, type, data, options);
     worker->Queue();
     return deferred.Promise();
 }
 
-/** printFile(filename, docName, printerName, type) */
+/** printFile(filename, docName, printerName, type[, options]) */
 Napi::Value PrintFile(const Napi::CallbackInfo &info)
 {
     Napi::Env env = info.Env();
@@ -549,17 +670,20 @@ Napi::Value PrintFile(const Napi::CallbackInfo &info)
     std::string docName;
     std::string name;
     std::string type;
+    PrintOptions options;
+    std::string optionsError;
     if (!readString(info, 0, "filename", filename, true) ||
         !readString(info, 1, "docName", docName, false) ||
         !readString(info, 2, "printerName", name, true) ||
-        !readString(info, 3, "type", type, true))
+        !readString(info, 3, "type", type, true) ||
+        !readPrintOptions(info, 4, options, optionsError))
     {
-        return env.Undefined();
+        return optionsError.empty() ? env.Undefined() : fail(env, optionsError);
     }
 
     std::unique_ptr<PrinterManager> manager = newManager();
     int jobId = 0;
-    std::string error = manager->printFile(name, docName, type, filename, jobId);
+    std::string error = manager->printFile(name, docName, type, filename, options, jobId);
     if (!error.empty())
     {
         return fail(env, error);
@@ -567,7 +691,7 @@ Napi::Value PrintFile(const Napi::CallbackInfo &info)
     return Napi::Number::New(env, jobId);
 }
 
-/** printFileAsync(filename, docName, printerName, type) -> Promise<jobId> */
+/** printFileAsync(filename, docName, printerName, type[, options]) -> Promise<jobId> */
 Napi::Value PrintFileAsync(const Napi::CallbackInfo &info)
 {
     Napi::Env env = info.Env();
@@ -577,16 +701,26 @@ Napi::Value PrintFileAsync(const Napi::CallbackInfo &info)
     std::string docName;
     std::string name;
     std::string type;
+    PrintOptions options;
+    std::string optionsError;
     if (!readString(info, 0, "filename", filename, true) ||
         !readString(info, 1, "docName", docName, false) ||
         !readString(info, 2, "printerName", name, true) ||
-        !readString(info, 3, "type", type, true))
+        !readString(info, 3, "type", type, true) ||
+        !readPrintOptions(info, 4, options, optionsError))
     {
-        deferred.Reject(env.Undefined());
+        if (optionsError.empty())
+        {
+            deferred.Reject(env.Undefined());
+        }
+        else
+        {
+            deferred.Reject(Napi::Error::New(env, optionsError).Value());
+        }
         return deferred.Promise();
     }
 
-    PrintWorker *worker = new PrintWorker(env, deferred, true, name, docName, type, filename);
+    PrintWorker *worker = new PrintWorker(env, deferred, true, name, docName, type, filename, options);
     worker->Queue();
     return deferred.Promise();
 }
@@ -596,6 +730,13 @@ Napi::Value GetSupportedPrintFormats(const Napi::CallbackInfo &info)
     Napi::Env env = info.Env();
     std::unique_ptr<PrinterManager> manager = newManager();
     return toArray(env, manager->getSupportedPrintFormats());
+}
+
+Napi::Value GetSupportedPrintOptions(const Napi::CallbackInfo &info)
+{
+    Napi::Env env = info.Env();
+    std::unique_ptr<PrinterManager> manager = newManager();
+    return toArray(env, manager->getSupportedPrintOptions());
 }
 
 Napi::Value GetSupportedJobCommands(const Napi::CallbackInfo &info)
@@ -621,6 +762,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
     exports.Set("printFileAsync", Napi::Function::New(env, PrintFileAsync));
     exports.Set("getSupportedPrintFormats", Napi::Function::New(env, GetSupportedPrintFormats));
     exports.Set("getSupportedJobCommands", Napi::Function::New(env, GetSupportedJobCommands));
+    exports.Set("getSupportedPrintOptions", Napi::Function::New(env, GetSupportedPrintOptions));
     return exports;
 }
 

@@ -1208,16 +1208,18 @@ public:
                                const std::string &command, bool &done);
     virtual std::string printDirect(const PrinterName &name, const std::string &docName,
                                     const std::string &type, const std::string &data,
-                                    int &jobId);
+                                    const PrintOptions &options, int &jobId);
     virtual std::string printFile(const PrinterName &name, const std::string &docName,
                                   const std::string &type, const std::string &filename,
-                                  int &jobId);
+                                  const PrintOptions &options, int &jobId);
     virtual std::vector<std::string> getSupportedPrintFormats();
     virtual std::vector<std::string> getSupportedJobCommands();
+    virtual std::vector<std::string> getSupportedPrintOptions();
 
 private:
     std::string sendDocument(const PrinterName &name, const std::string &docName,
-                             const std::string &type, ChunkSource &source, int &jobId);
+                             const std::string &type, ChunkSource &source,
+                             const PrintOptions &options, int &jobId);
     std::string jobsOfQueue(const std::string &queue, bool includeCompleted,
                             std::vector<JobInfo> &jobs);
     void fillPrinter(cups_dest_t *dest, PrinterInfo &printer);
@@ -1819,9 +1821,86 @@ std::string PosixPrinterManager::setJob(const PrinterName &name, int jobId,
     return std::string();
 }
 
+/** Maps per job options to the IPP keywords CUPS understands. */
+void appendJobOptions(const PrintOptions &options, int &numOptions, cups_option_t **list)
+{
+    struct Option
+    {
+        const char *name;
+        std::string value;
+    };
+
+    std::vector<Option> wanted;
+    if (options.copies > 0)
+    {
+        std::ostringstream stream;
+        stream << options.copies;
+        Option copies;
+        copies.name = "copies";
+        copies.value = stream.str();
+        wanted.push_back(copies);
+    }
+    if (!options.duplex.empty())
+    {
+        Option sides;
+        sides.name = "sides";
+        sides.value = options.duplex == "SIMPLEX"
+                          ? "one-sided"
+                          : (options.duplex == "VERTICAL" ? "two-sided-long-edge"
+                                                          : "two-sided-short-edge");
+        wanted.push_back(sides);
+    }
+    if (!options.paperSize.empty())
+    {
+        Option media;
+        media.name = "media";
+        media.value = options.paperSize;
+        wanted.push_back(media);
+    }
+    if (!options.mediaType.empty())
+    {
+        Option mediaType;
+        mediaType.name = "media-type";
+        mediaType.value = options.mediaType;
+        wanted.push_back(mediaType);
+    }
+    if (!options.orientation.empty())
+    {
+        Option orientation;
+        orientation.name = "orientation-requested";
+        // IPP orientation-requested: 3 portrait, 4 landscape.
+        orientation.value = options.orientation == "LANDSCAPE" ? "4" : "3";
+        wanted.push_back(orientation);
+    }
+    if (!options.pageRange.empty())
+    {
+        Option range;
+        range.name = "page-ranges";
+        range.value = options.pageRange;
+        wanted.push_back(range);
+    }
+    if (options.collate >= 0)
+    {
+        Option collate;
+        collate.name = "multiple-document-handling";
+        collate.value = options.collate > 0 ? "separate-documents-collated-copies"
+                                           : "separate-documents-uncollated-copies";
+        wanted.push_back(collate);
+    }
+
+    for (size_t i = 0; i < wanted.size(); ++i)
+    {
+        const int next = cupsAddOption(wanted[i].name, wanted[i].value.c_str(), numOptions, list);
+        if (next > numOptions)
+        {
+            numOptions = next;
+        }
+    }
+}
+
 std::string PosixPrinterManager::sendDocument(const PrinterName &name, const std::string &docName,
                                               const std::string &type, ChunkSource &source,
-                                              int &jobId)
+                                              const PrintOptions &options, int &jobId)
 {
     jobId = 0;
     if (name.empty())
@@ -1848,7 +1927,12 @@ std::string PosixPrinterManager::sendDocument(const PrinterName &name, const std
     std::string queue = queueName(name);
     std::string title = docName.empty() ? std::string("node-printing job") : docName;
 
-    int id = cupsCreateJob(CUPS_HTTP_DEFAULT, queue.c_str(), title.c_str(), 0, NULL);
+    int numOptions = 0;
+    cups_option_t *jobOptions = NULL;
+    appendJobOptions(options, numOptions, &jobOptions);
+
+    int id = cupsCreateJob(CUPS_HTTP_DEFAULT, queue.c_str(), title.c_str(), numOptions, jobOptions);
+    cupsFreeOptions(numOptions, jobOptions);
     if (id == 0)
     {
         std::string message = cupsLastErrorString();
@@ -1895,34 +1979,48 @@ std::string PosixPrinterManager::sendDocument(const PrinterName &name, const std
 
 std::string PosixPrinterManager::printDirect(const PrinterName &name, const std::string &docName,
                                              const std::string &type, const std::string &data,
-                                             int &jobId)
+                                             const PrintOptions &options, int &jobId)
 {
+    jobId = 0;
     if (data.empty())
     {
-        jobId = 0;
         return "empty document";
     }
+
+    PrintOptions settings = options;
+    std::string error = normalisePrintOptions(settings);
+    if (!error.empty())
+    {
+        return error;
+    }
+
     BufferSource source(data);
-    return sendDocument(name, docName, type, source, jobId);
+    return sendDocument(name, docName, type, source, settings, jobId);
 }
 
 std::string PosixPrinterManager::printFile(const PrinterName &name, const std::string &docName,
                                            const std::string &type, const std::string &filename,
-                                           int &jobId)
+                                           const PrintOptions &options, int &jobId)
 {
+    jobId = 0;
     if (filename.empty())
     {
-        jobId = 0;
         return "file name required";
+    }
+
+    PrintOptions settings = options;
+    std::string error = normalisePrintOptions(settings);
+    if (!error.empty())
+    {
+        return error;
     }
 
     FileSource source(filename);
     if (!source.valid())
     {
-        jobId = 0;
         return "cannot read the file: " + filename;
     }
-    return sendDocument(name, docName, type, source, jobId);
+    return sendDocument(name, docName, type, source, settings, jobId);
 }
 
 std::vector<std::string> PosixPrinterManager::getSupportedPrintFormats()
@@ -1955,6 +2053,20 @@ std::vector<std::string> PosixPrinterManager::getSupportedJobCommands()
     commands.push_back("HOLD");
     commands.push_back("RELEASE");
     return commands;
+}
+
+/** CUPS accepts every option of PrintOptions. */
+std::vector<std::string> PosixPrinterManager::getSupportedPrintOptions()
+{
+    std::vector<std::string> options;
+    options.push_back("copies");
+    options.push_back("duplex");
+    options.push_back("paperSize");
+    options.push_back("mediaType");
+    options.push_back("orientation");
+    options.push_back("pageRange");
+    options.push_back("collate");
+    return options;
 }
 
 PrinterManager *createPrinterManager()

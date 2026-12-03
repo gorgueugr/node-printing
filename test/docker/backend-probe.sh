@@ -28,5 +28,19 @@ fi
 
 # STATE: + is how a backend tells CUPS that everything is fine.
 echo "STATE: +none"
+
+# The attributes CUPS resolved for the job (copies, sides, media, ...) are
+# exported to the backend in CUPS_* variables and in the argument list. They are
+# recorded next to the document so the test can prove that the per job options
+# sent by the library reached the backend.
+{
+    echo "--- job ---"
+    echo "arg_copies=${4:-}"
+    # CUPS passes the resolved job options as the fifth argument,
+    # space separated key=value pairs.
+    echo "arg_options=${5:-}"
+    env | grep '^CUPS_' | sort
+} >>"$destination.options" 2>/dev/null || true
+
 cat "$job_file" >>"$destination" || exit 1
 exit 0

@@ -39,6 +39,7 @@ const api = [
   'cancelJob',
   'getSupportedJobCommands',
   'getSupportedPrintFormats',
+  'getSupportedPrintOptions',
   'printDirect',
   'printDirectAsync',
   'printFile',
@@ -149,6 +150,61 @@ check('an unsupported data type is refused with the supported list', () => {
 
 check('empty documents are refused', () => {
   assert.throws(() => printing.printDirect(Buffer.alloc(0), 'printer', 'doc', 'RAW'), /empty/i);
+});
+
+check('getSupportedPrintOptions returns the per job options', () => {
+  const options = printing.getSupportedPrintOptions();
+  assert.ok(Array.isArray(options) && options.length > 0, 'must be a non-empty array');
+  for (const name of ['copies', 'duplex', 'paperSize', 'orientation', 'collate']) {
+    assert.ok(options.includes(name), name + ' must be supported on every platform');
+  }
+  console.log('       options: ' + options.join(', '));
+});
+
+check('a per job option object is validated before anything is spooled', () => {
+  const printer = 'definitely-not-a-printer';
+  assert.throws(
+    () => printing.printDirect('data', printer, 'doc', 'RAW', { copy: 2 }),
+    /unknown print option "copy"/
+  );
+  assert.throws(
+    () => printing.printDirect('data', printer, 'doc', 'RAW', { duplex: 'SIDEWAYS' }),
+    /unsupported duplex/
+  );
+  assert.throws(
+    () => printing.printDirect('data', printer, 'doc', 'RAW', { orientation: 'DIAGONAL' }),
+    /unsupported orientation/
+  );
+  assert.throws(
+    () => printing.printDirect('data', printer, 'doc', 'RAW', { copies: -1 }),
+    /copies must be a positive/
+  );
+  assert.throws(
+    () => printing.printDirect('data', printer, 'doc', 'RAW', 'copies=2'),
+    /printOptions must be an object/
+  );
+  assert.throws(
+    () => printing.printDirect('data', printer, 'doc', 'RAW', { copies: 'two' }),
+    /printOptions\.copies must be a number/
+  );
+});
+
+check('the print options are refused when the platform cannot honour them', () => {
+  const printer = 'definitely-not-a-printer';
+  if (process.platform === 'win32') {
+    // Winspool has no page range for a document.
+    assert.throws(
+      () => printing.printDirect('data', printer, 'doc', 'XPS_PASS', { pageRange: '1-2' }),
+      /pageRange is not supported on Windows/
+    );
+    // A RAW document ignores the DEVMODE on Windows.
+    assert.throws(
+      () => printing.printDirect('data', printer, 'doc', 'RAW', { duplex: 'VERTICAL' }),
+      /RAW documents go straight to the device/
+    );
+  }
+  // Either way the error has to name the offending option, never fail silently.
+  assert.ok(!printing.getSupportedPrintOptions().includes('pageRange') === (process.platform === 'win32'));
 });
 
 check('the async print functions return promises', () => {

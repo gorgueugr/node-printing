@@ -39,11 +39,12 @@ printing.setJob('office', jobId, 'CANCEL');
 4. [Data types](#data-types)
 5. [Job commands and print formats per platform](#job-commands-and-print-formats-per-platform)
 6. [Asynchronous printing](#asynchronous-printing)
-7. [Errors](#errors)
-8. [Testing](#testing)
-9. [Architecture](#architecture)
-10. [Migrating from the 1.x API](#migrating-from-the-1x-api)
-11. [Limitations](#limitations)
+7. [Per job print options](#per-job-print-options)
+8. [Errors](#errors)
+9. [Testing](#testing)
+10. [Architecture](#architecture)
+11. [Migrating from the 1.x API](#migrating-from-the-1x-api)
+12. [Limitations](#limitations)
 
 ---
 
@@ -141,10 +142,11 @@ import { getPrinters, printFile } from 'node-printing';
 | `cancelJob(printerName, jobId)` | Shorthand for `setJob(printerName, jobId, 'CANCEL')`. |
 | `getSupportedJobCommands()` | Commands accepted by `setJob` on this platform. |
 | `getSupportedPrintFormats()` | Data types accepted by the print functions. |
-| `printDirect(data, printerName[, docName][, type])` | Sends a string, `Buffer` or `TypedArray`. Returns the spooler job id. |
-| `printDirectAsync(data, printerName[, docName][, type])` | Same, asynchronous: returns `Promise<number>`. |
-| `printFile(filename, docName, printerName, type)` | Sends a file without loading it into memory. Returns the job id. |
-| `printFileAsync(filename, docName, printerName, type)` | Same, asynchronous: returns `Promise<number>`. |
+| `printDirect(data, printerName[, docName][, type][, options])` | Sends a string, `Buffer` or `TypedArray`. Returns the spooler job id. |
+| `printDirectAsync(data, printerName[, docName][, type][, options])` | Same, asynchronous: returns `Promise<number>`. |
+| `printFile(filename, docName, printerName, type[, options])` | Sends a file without loading it into memory. Returns the job id. |
+| `printFileAsync(filename, docName, printerName, type[, options])` | Same, asynchronous: returns `Promise<number>`. |
+| `getSupportedPrintOptions()` | Per job options honoured on this platform. |
 
 Notes:
 
@@ -257,6 +259,80 @@ thread pool and return a promise:
 ```js
 const jobId = await printing.printDirectAsync(bigBuffer, 'office', 'big-report.ps', 'POSTSCRIPT');
 ```
+
+## Per job print options
+
+`printDirect`, `printDirectAsync`, `printFile` and `printFileAsync` take an
+optional last argument that overrides the queue configuration **for that job
+only**. The queue keeps its own defaults, so two jobs can go out with different
+paper or duplex settings at the same time.
+
+```js
+const jobId = printing.printFile('report.pdf', 'report', 'office', 'PDF', {
+  copies: 2,
+  duplex: 'VERTICAL',   // long edge binding
+  paperSize: 'A4',
+  mediaType: 'Plain',
+  orientation: 'PORTRAIT',
+  pageRange: '1-3,7',   // CUPS only
+  collate: true,
+});
+```
+
+| Option | Values | Notes |
+| --- | --- | --- |
+| `copies` | 1 - 9999 | Number of copies. |
+| `duplex` | `'SIMPLEX'`, `'VERTICAL'`, `'HORIZONTAL'` | Aliases `'ONE-SIDED'`, `'LONG-EDGE'`, `'SHORT-EDGE'` are accepted. `VERTICAL` is long edge binding. |
+| `paperSize` | `'A4'`, `'LETTER'`, `'A5'`... | Same vocabulary as `PrinterDevMode.paperSize`. |
+| `mediaType` | `'Plain'`, `'Glossy'`, `'Transparency'`... | Same vocabulary as `PrinterDevMode.mediaType`. |
+| `orientation` | `'PORTRAIT'`, `'LANDSCAPE'` | |
+| `pageRange` | `'1-3,7'` | CUPS only; Winspool has no page range for a document. |
+| `collate` | `true` / `false` | |
+
+The names are the ones `getPrinterDevMode()` reports, so a value read from the
+queue can be passed straight back:
+
+```js
+const devMode = printing.getPrinterDevMode('office');
+printing.printDirect(data, 'office', 'invoice', 'PDF', {
+  paperSize: devMode.paperSize,
+  duplex: devMode.duplex,
+});
+```
+
+Everything is validated before a byte is spooled: an unknown key (`copy`
+instead of `copies`), a value out of range, or an option the platform cannot
+honour throws an error naming the field, instead of printing with the defaults
+and no warning. `getSupportedPrintOptions()` returns what the running platform
+accepts.
+
+### How each platform applies them
+
+**CUPS** sends them as IPP attributes (`copies`, `sides`, `media`,
+`media-type`, `orientation-requested`, `page-ranges`,
+`multiple-document-handling`). CUPS validates them against the PPD of the queue
+and refuses the job when the printer does not support one of them, so a bad
+combination fails loudly instead of printing something else.
+
+**Windows** reads the DEVMODE of the queue, writes the requested fields into a
+copy of it, lets the driver merge both, and passes the result to `OpenPrinterW`
+through `PRINTER_DEFAULTS` — the structure Microsoft documents as the device
+mode `StartDocPrinter` uses for the document. Nothing global is touched: the
+queue defaults are the same after the call, and the job's own DEVMODE (visible
+in `JOB_INFO_2.pDevMode`) carries the overrides only for that job.
+
+Two Winspool limits are worth knowing, and both are reported as errors rather
+than ignored:
+
+- **A `RAW` document ignores the DEVMODE.** Microsoft documents this, so
+  `duplex`, `paperSize`, `mediaType`, `orientation` and `collate` are refused
+  for `type: 'RAW'`; use a driver rendered type (`XPS_PASS` is the one most
+  drivers accept) or change the queue defaults. `copies` does work for RAW:
+  the stream is written once per copy.
+- **The data type has to be one the driver knows.** Several drivers accept only
+  `RAW` and `XPS_PASS` and answer `ERROR_INVALID_DATATYPE` (1804) for `TEXT` or
+  `PDF`. `getSupportedPrintFormats()` lists the platform's formats, not the
+  driver's.
 
 ## Errors
 

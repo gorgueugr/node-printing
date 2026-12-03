@@ -287,6 +287,35 @@ public:
         return true;
     }
 
+    /**
+     * Opens the printer with a DEVMODE that applies to the documents spooled
+     * through the handle. Microsoft documents PRINTER_DEFAULTS.pDevMode as the
+     * device mode StartDocPrinter uses.
+     *
+     * pDatatype stays NULL on purpose: OpenPrinterW validates that member
+     * against the driver and fails with ERROR_INVALID_DATATYPE for anything the
+     * driver does not know, which would turn a clear StartDocPrinter error into
+     * a puzzling OpenPrinter one. The data type keeps travelling in DOC_INFO_1.
+     */
+    bool openWithDefaults(const std::wstring &printerName, DEVMODEW *devMode)
+    {
+        close();
+        if (printerName.empty())
+        {
+            return false;
+        }
+        PRINTER_DEFAULTSW defaults;
+        defaults.pDatatype = NULL;
+        defaults.pDevMode = devMode;
+        defaults.DesiredAccess = PRINTER_ACCESS_USE;
+        if (!OpenPrinterW(const_cast<LPWSTR>(printerName.c_str()), &_handle, &defaults))
+        {
+            _handle = NULL;
+            return false;
+        }
+        return true;
+    }
+
     void close()
     {
         if (_handle != NULL)
@@ -1214,8 +1243,188 @@ std::string printerDataValueToString(const PRINTER_ENUM_VALUESW &value)
 }
 
 /* ------------------------------------------------------------------ */
+/* per job DEVMODE                                                    */
+/* ------------------------------------------------------------------ */
+
+/** Case insensitive lookup of the numeric code of a canonical name. */
+DWORD codeForName(const std::string &name, const NameToFlagMap &map)
+{
+    const std::string wanted = toUpperAscii(trimAscii(name));
+    for (NameToFlagMap::const_iterator it = map.begin(); it != map.end(); ++it)
+    {
+        if (toUpperAscii(it->first) == wanted)
+        {
+            return it->second;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Builds the DEVMODE a single job will be printed with.
+ *
+ * The queue default is read from the driver, the requested fields are written
+ * into a copy of it and the driver merges both copies, so everything the caller
+ * did not ask for keeps the value the queue reports.
+ *
+ * The result is handed to OpenPrinterW through PRINTER_DEFAULTS: that structure
+ * is documented as the DEVMODE StartDocPrinterW uses for the document, which is
+ * what makes per job options possible without touching the queue defaults.
+ */
+std::string buildJobDevMode(const std::string &name, HANDLE printer, const std::wstring &wideName,
+                            PrintOptions options, std::vector<DEVMODEW> &devMode)
+{
+    LONG size = DocumentPropertiesW(NULL, printer, const_cast<LPWSTR>(wideName.c_str()), NULL, NULL, 0);
+    if (size <= 0)
+    {
+        return "the driver of \"" + name + "\" cannot describe its DEVMODE, so per job options "
+               "are not available";
+    }
+
+    std::vector<DEVMODEW> current = allocateStructures<DEVMODEW>(static_cast<DWORD>(size));
+    if (DocumentPropertiesW(NULL, printer, const_cast<LPWSTR>(wideName.c_str()), current.data(),
+                            NULL, DM_OUT_BUFFER) != IDOK)
+    {
+        return errorWithCode("DocumentPropertiesW could not read the DEVMODE of \"" + name + "\"",
+                             GetLastError());
+    }
+
+    std::vector<DEVMODEW> requested = allocateStructures<DEVMODEW>(static_cast<DWORD>(size));
+    std::memcpy(requested.data(), current.data(), static_cast<size_t>(size));
+    DEVMODEW &wanted = requested[0];
+
+    if (options.copies > 0)
+    {
+        wanted.dmCopies = static_cast<short>(options.copies);
+        wanted.dmFields |= DM_COPIES;
+    }
+    if (!options.duplex.empty())
+    {
+        wanted.dmDuplex = options.duplex == "SIMPLEX"
+                              ? DMDUP_SIMPLEX
+                              : (options.duplex == "VERTICAL" ? DMDUP_VERTICAL : DMDUP_HORIZONTAL);
+        wanted.dmFields |= DM_DUPLEX;
+    }
+    if (!options.paperSize.empty())
+    {
+        const DWORD paper = codeForName(options.paperSize, getPaperSizeMap());
+        if (paper == 0)
+        {
+            return "unsupported paperSize \"" + options.paperSize +
+                   "\"; use a DMPAPER name such as A4, A5, LETTER, LEGAL, TABLOID or A3";
+        }
+        wanted.dmPaperSize = static_cast<short>(paper);
+        wanted.dmFields |= DM_PAPERSIZE;
+    }
+    if (!options.mediaType.empty())
+    {
+        const DWORD media = codeForName(options.mediaType, getMediaTypeMap());
+        if (media == 0)
+        {
+            return "unsupported mediaType \"" + options.mediaType +
+                   "\" on Windows; accepted values are Plain, Transparency, Glossy, User";
+        }
+        wanted.dmMediaType = media;
+        wanted.dmFields |= DM_MEDIATYPE;
+    }
+    if (!options.orientation.empty())
+    {
+        wanted.dmOrientation =
+            options.orientation == "LANDSCAPE" ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
+        wanted.dmFields |= DM_ORIENTATION;
+    }
+    if (options.collate >= 0)
+    {
+        wanted.dmCollate = options.collate > 0 ? DMCOLLATE_TRUE : DMCOLLATE_FALSE;
+        wanted.dmFields |= DM_COLLATE;
+    }
+
+    devMode = allocateStructures<DEVMODEW>(static_cast<DWORD>(size));
+    if (DocumentPropertiesW(NULL, printer, const_cast<LPWSTR>(wideName.c_str()), devMode.data(),
+                            requested.data(), DM_IN_BUFFER | DM_OUT_BUFFER) != IDOK)
+    {
+        return "the driver of \"" + name +
+               "\" refused the requested print options (it may not support one of them)";
+    }
+    return std::string();
+}
+
+/* ------------------------------------------------------------------ */
 /* the Windows implementation                                          */
 /* ------------------------------------------------------------------ */
+
+/**
+ * Decides how a job applies its options.
+ *
+ * `devMode` stays empty when nothing has to be overridden (the caller then
+ * prints exactly as before). `repeats` is the number of times the document has
+ * to be written: only RAW jobs use it, because Microsoft documents that the
+ * DEVMODE is ignored for them.
+ */
+std::string prepareJobDevMode(const std::string &name, const std::wstring &wideName,
+                              const std::string &upperType, const PrintOptions &options,
+                              std::vector<DEVMODEW> &devMode, int &repeats)
+{
+    devMode.clear();
+    repeats = 1;
+
+    if (options.empty())
+    {
+        return std::string();
+    }
+
+    if (!options.pageRange.empty())
+    {
+        return "pageRange is not supported on Windows: the spooler has no page range for a "
+               "document, so split it before printing (or print through CUPS)";
+    }
+
+    if (upperType == "RAW")
+    {
+        std::string unsupported;
+        const struct
+        {
+            const char *field;
+            bool set;
+        } fields[] = {{"duplex", !options.duplex.empty()},
+                      {"paperSize", !options.paperSize.empty()},
+                      {"mediaType", !options.mediaType.empty()},
+                      {"orientation", !options.orientation.empty()},
+                      {"collate", options.collate >= 0}};
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
+        {
+            if (fields[i].set)
+            {
+                if (!unsupported.empty())
+                {
+                    unsupported += ", ";
+                }
+                unsupported += fields[i].field;
+            }
+        }
+        if (!unsupported.empty())
+        {
+            return "RAW documents go straight to the device and Windows ignores their DEVMODE, so "
+                   "these options cannot be applied: " +
+                   unsupported +
+                   ". Send the document as PDF, TEXT or XPS_PASS, or change the queue defaults.";
+        }
+        // The stream itself is the unit of work: writing it again is the copy.
+        if (options.copies > 1)
+        {
+            repeats = options.copies;
+        }
+        return std::string();
+    }
+
+    PrinterHandle handle;
+    if (!handle.open(wideName))
+    {
+        DWORD code = GetLastError();
+        return queueOpenError(name, code);
+    }
+    return buildJobDevMode(name, handle.get(), wideName, options, devMode);
+}
 
 class WinPrinterManager : public PrinterManager
 {
@@ -1234,11 +1443,14 @@ public:
     virtual std::string setJob(const PrinterName &name, int jobId, const std::string &command,
                                bool &done);
     virtual std::string printDirect(const PrinterName &name, const std::string &docName,
-                                    const std::string &type, const std::string &data, int &jobId);
+                                    const std::string &type, const std::string &data,
+                                    const PrintOptions &options, int &jobId);
     virtual std::string printFile(const PrinterName &name, const std::string &docName,
-                                  const std::string &type, const std::string &filename, int &jobId);
+                                  const std::string &type, const std::string &filename,
+                                  const PrintOptions &options, int &jobId);
     virtual std::vector<std::string> getSupportedPrintFormats();
     virtual std::vector<std::string> getSupportedJobCommands();
+    virtual std::vector<std::string> getSupportedPrintOptions();
 };
 
 std::string WinPrinterManager::getPrinters(std::vector<PrinterInfo> &printers)
@@ -1675,7 +1887,7 @@ std::string WinPrinterManager::setJob(const PrinterName &name, int jobId,
 
 std::string WinPrinterManager::printDirect(const PrinterName &name, const std::string &docName,
                                            const std::string &type, const std::string &data,
-                                           int &jobId)
+                                           const PrintOptions &options, int &jobId)
 {
     jobId = 0;
 
@@ -1695,8 +1907,27 @@ std::string WinPrinterManager::printDirect(const PrinterName &name, const std::s
         return "printer name must not be empty";
     }
 
+    PrintOptions settings = options;
+    std::string error = normalisePrintOptions(settings);
+    if (!error.empty())
+    {
+        return error;
+    }
+
+    const std::wstring wideType = utf8ToWide(upperType);
+    std::vector<DEVMODEW> jobDevMode;
+    int repeats = 1;
+    error = prepareJobDevMode(name, wideName, upperType, settings, jobDevMode, repeats);
+    if (!error.empty())
+    {
+        return error;
+    }
+
     PrinterHandle handle;
-    if (!handle.open(wideName))
+    const bool opened = jobDevMode.empty()
+                            ? handle.open(wideName)
+                            : handle.openWithDefaults(wideName, jobDevMode.data());
+    if (!opened)
     {
         DWORD code = GetLastError();
         return queueOpenError(name, code);
@@ -1706,7 +1937,7 @@ std::string WinPrinterManager::printDirect(const PrinterName &name, const std::s
     SpoolJobWriter writer;
     writer.attach(handle.get());
 
-    if (!writer.startDocument(wideDocumentName, utf8ToWide(upperType)))
+    if (!writer.startDocument(wideDocumentName, wideType))
     {
         DWORD code = GetLastError();
         return errorWithCode("StartDocPrinterW failed on printer \"" + name + "\"", code);
@@ -1718,9 +1949,12 @@ std::string WinPrinterManager::printDirect(const PrinterName &name, const std::s
     }
 
     std::string writeError;
-    if (!writer.writeChunked(data.data(), data.size(), writeError))
+    for (int copy = 0; copy < repeats; ++copy)
     {
-        return writeError;
+        if (!writer.writeChunked(data.data(), data.size(), writeError))
+        {
+            return writeError;
+        }
     }
 
     if (!writer.endPage())
@@ -1740,7 +1974,7 @@ std::string WinPrinterManager::printDirect(const PrinterName &name, const std::s
 
 std::string WinPrinterManager::printFile(const PrinterName &name, const std::string &docName,
                                          const std::string &type, const std::string &filename,
-                                         int &jobId)
+                                         const PrintOptions &options, int &jobId)
 {
     jobId = 0;
 
@@ -1773,6 +2007,22 @@ std::string WinPrinterManager::printFile(const PrinterName &name, const std::str
         return "file \"" + filename + "\" is a directory";
     }
 
+    PrintOptions settings = options;
+    std::string error = normalisePrintOptions(settings);
+    if (!error.empty())
+    {
+        return error;
+    }
+
+    const std::wstring wideType = utf8ToWide(upperType);
+    std::vector<DEVMODEW> jobDevMode;
+    int repeats = 1;
+    error = prepareJobDevMode(name, wideName, upperType, settings, jobDevMode, repeats);
+    if (!error.empty())
+    {
+        return error;
+    }
+
     // Opened through std::filesystem so that the UTF-8 path reaches Win32 as UTF-16.
     std::ifstream file(std::filesystem::u8path(filename).c_str(), std::ios::in | std::ios::binary);
     if (!file.is_open())
@@ -1781,7 +2031,10 @@ std::string WinPrinterManager::printFile(const PrinterName &name, const std::str
     }
 
     PrinterHandle handle;
-    if (!handle.open(wideName))
+    const bool opened = jobDevMode.empty()
+                            ? handle.open(wideName)
+                            : handle.openWithDefaults(wideName, jobDevMode.data());
+    if (!opened)
     {
         DWORD code = GetLastError();
         return queueOpenError(name, code);
@@ -1792,7 +2045,7 @@ std::string WinPrinterManager::printFile(const PrinterName &name, const std::str
     SpoolJobWriter writer;
     writer.attach(handle.get());
 
-    if (!writer.startDocument(wideDocumentName, utf8ToWide(upperType)))
+    if (!writer.startDocument(wideDocumentName, wideType))
     {
         DWORD code = GetLastError();
         return errorWithCode("StartDocPrinterW failed on printer \"" + name + "\"", code);
@@ -1804,27 +2057,32 @@ std::string WinPrinterManager::printFile(const PrinterName &name, const std::str
     }
 
     std::vector<char> buffer(1024 * 1024);
-    for (;;)
+    for (int copy = 0; copy < repeats; ++copy)
     {
-        file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const std::streamsize read = file.gcount();
-        if (read > 0)
+        file.clear();
+        file.seekg(0, std::ios::beg);
+        for (;;)
         {
-            std::string writeError;
-            if (!writer.writeChunked(buffer.data(), static_cast<size_t>(read), writeError))
+            file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+            const std::streamsize read = file.gcount();
+            if (read > 0)
             {
-                return writeError;
+                std::string writeError;
+                if (!writer.writeChunked(buffer.data(), static_cast<size_t>(read), writeError))
+                {
+                    return writeError;
+                }
+            }
+            if (read < static_cast<std::streamsize>(buffer.size()))
+            {
+                break; // end of file, or a read error reported below
             }
         }
-        if (read < static_cast<std::streamsize>(buffer.size()))
-        {
-            break; // end of file, or a read error reported below
-        }
-    }
 
-    if (file.bad())
-    {
-        return "failed while reading \"" + filename + "\"";
+        if (file.bad())
+        {
+            return "failed while reading \"" + filename + "\"";
+        }
     }
 
     if (!writer.endPage())
@@ -1850,6 +2108,19 @@ std::vector<std::string> WinPrinterManager::getSupportedPrintFormats()
 std::vector<std::string> WinPrinterManager::getSupportedJobCommands()
 {
     return allJobCommands();
+}
+
+/** Winspool has no page range for a document, so pageRange is not listed. */
+std::vector<std::string> WinPrinterManager::getSupportedPrintOptions()
+{
+    std::vector<std::string> options;
+    options.push_back("copies");
+    options.push_back("duplex");
+    options.push_back("paperSize");
+    options.push_back("mediaType");
+    options.push_back("orientation");
+    options.push_back("collate");
+    return options;
 }
 
 } // namespace
