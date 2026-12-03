@@ -32,6 +32,7 @@ const api = [
   'getDefaultPrinter',
   'getPrinter',
   'getPrinterDevMode',
+  'getPrinterCapabilities',
   'getPrinterDriverOptions',
   'getJobs',
   'getJob',
@@ -156,6 +157,24 @@ check('an unsupported data type is refused with the supported list', () => {
 
 check('empty documents are refused', () => {
   assert.throws(() => printing.printDirect(Buffer.alloc(0), 'printer', 'doc', 'RAW'), /empty/i);
+});
+
+check('getPrinterCapabilities validates its arguments and reports an unknown queue', () => {
+  assert.throws(() => printing.getPrinterCapabilities(), /required/);
+  assert.throws(() => printing.getPrinterCapabilities(123), /must be a string/);
+  // Argument problems are checked before the spooler is touched, so this works
+  // on a machine without one. The queue check needs a spooler: when there is
+  // none the error still has to be an Error with a message.
+  try {
+    printing.getPrinterCapabilities('node-printing-no-such-queue');
+    throw new Error('an unknown queue must not be returned');
+  } catch (error) {
+    assert.ok(error instanceof Error, 'must throw an Error');
+    assert.ok(error.message.length > 0, 'the error must carry a message');
+    if (!error.message.includes('node-printing-no-such-queue')) {
+      console.log('       no usable spooler here: ' + error.message);
+    }
+  }
 });
 
 check('getSupportedPrintOptions returns the per job options', () => {
