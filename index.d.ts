@@ -272,6 +272,50 @@ export function printFileAsync(
   options?: PrintOptions
 ): Promise<number>;
 
+/**
+ * Event delivered to the `watchJobs` callback.
+ *
+ * `added` carries `previous: null`; `changed` and `removed` carry the last
+ * snapshot of the job in `previous` (for `removed`, `job` is that same
+ * snapshot, so a consumer never has to read `previous` to know the job).
+ * An `error` event carries the spooler error instead: the watch keeps polling
+ * unless `fatal` is true, which happens after five failures in a row and means
+ * the watch stopped itself.
+ */
+export type JobEvent =
+  | { type: 'added'; job: JobInfo; previous: null }
+  | { type: 'changed'; job: JobInfo; previous: JobInfo }
+  | { type: 'removed'; job: JobInfo; previous: JobInfo }
+  | { type: 'error'; error: Error; fatal: boolean };
+
+/** Options of `watchJobs`. */
+export interface JobWatchOptions {
+  /** Poll interval in milliseconds, at least 100. Defaults to 1000. */
+  intervalMs?: number;
+  /** Also list completed jobs. Defaults to false. */
+  includeCompleted?: boolean;
+}
+
+/**
+ * Handle of a running watch. Call `stop()` to end it; the call is idempotent.
+ * The underlying timer is unref'ed, so it does not keep the process alive.
+ */
+export interface JobWatchHandle {
+  stop(): void;
+}
+
+/**
+ * Watches jobs without polling by hand: lists the queues every `intervalMs`
+ * and reports `added`, `changed` (state or status differs) and `removed` jobs.
+ * Jobs already queued when the watch starts are the baseline and produce no
+ * events.
+ */
+export function watchJobs(
+  printerName: string | undefined,
+  callback: (event: JobEvent) => void,
+  options?: JobWatchOptions
+): JobWatchHandle;
+
 declare const printing: {
   getPrinters: typeof getPrinters;
   getDefaultPrinterName: typeof getDefaultPrinterName;
@@ -292,6 +336,7 @@ declare const printing: {
   getSupportedQueueActions: typeof getSupportedQueueActions;
   getSupportedPrintFormats: typeof getSupportedPrintFormats;
   getSupportedPrintOptions: typeof getSupportedPrintOptions;
+  watchJobs: typeof watchJobs;
   printDirect: typeof printDirect;
   printDirectAsync: typeof printDirectAsync;
   printFile: typeof printFile;
