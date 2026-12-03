@@ -12,6 +12,7 @@ export const getDefaultPrinterName = api.getDefaultPrinterName;
 export const getDefaultPrinter = api.getDefaultPrinter;
 export const getPrinter = api.getPrinter;
 export const getPrinterDevMode = api.getPrinterDevMode;
+export const getPrinterCapabilities = api.getPrinterCapabilities;
 export const getPrinterDriverOptions = api.getPrinterDriverOptions;
 export const getJobs = api.getJobs;
 export const getJob = api.getJob;
