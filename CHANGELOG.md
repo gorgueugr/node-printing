@@ -4,6 +4,33 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-03
+
+### Added
+
+- `watchJobs([printerName], callback[, options])`: job tracking in real time
+  without polling by hand. It lists the watched queue (or every queue when the
+  name is omitted) on a timer and diffs the jobs by id, calling back with
+  `added`, `changed` (when `state` or `status` differs, carrying the previous
+  snapshot) and `removed` events. The interval defaults to 1000 ms and can be
+  set with `intervalMs`; `includeCompleted` also lists finished jobs. It is
+  plain JavaScript over `getJobs()`, so it needs no new native code and behaves
+  the same on every platform.
+- The watch returns a handle whose `stop()` ends it (idempotent). Its timer is
+  unref'ed, so a script whose only pending work is a watch exits instead of
+  being kept alive.
+- Spooler failures during a watch are delivered as `{ type: 'error', error }`
+  events instead of exceptions, and the watch gives up after five failures in a
+  row, reporting the last one with `fatal: true`.
+- `JobEvent`, `JobWatchOptions` and `JobWatchHandle` in `index.d.ts`.
+
+### Changed
+
+- `test/smoke.cjs` checks the argument validation, the handle and the retry
+  limit without needing a printer; `test/spooler.cjs` drives a real cycle on a
+  paused queue (`added`, then the cancelled job is reported as `removed` or as
+  a terminal `changed`).
+
 ## [2.2.0] - 2026-12-03
 
 ### Added
