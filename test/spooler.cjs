@@ -429,6 +429,85 @@ async function main() {
   }
 
   /* ---------------------------------------------------------------- */
+  /* watching jobs                                                    */
+  /* ---------------------------------------------------------------- */
+
+  // A watch can only report a job that stays in the listing between two polls,
+  // so this block runs against a paused queue: the job is queued and held there
+  // instead of being rendered before the first poll. Pausing is an
+  // administrative operation, and the same permission refusal that skips the
+  // queue administration block below makes this block skip too.
+  let canWatch = true;
+  try {
+    printing.pauseQueue(testPrinter);
+  } catch (error) {
+    if (!/cannot administer|queue administration requires/.test(error.message)) {
+      throw error;
+    }
+    canWatch = false;
+    console.log('SKIPPED job watching: ' + error.message);
+  }
+
+  if (canWatch) {
+    const events = [];
+    const handle = printing.watchJobs(testPrinter, (event) => events.push(event), { intervalMs: 100 });
+    ok('watchJobs() returns a handle with a stop() method', typeof handle.stop === 'function');
+
+    let watchJobId = 0;
+    try {
+      watchJobId = printing.printDirect(
+        Buffer.from('watch probe\n'),
+        testPrinter,
+        'node-printing watch probe',
+        'RAW'
+      );
+      ok('a job queued while watching gets an id', Number.isInteger(watchJobId) && watchJobId > 0);
+
+      const added = await waitFor('the watch reports the new job as added', () => {
+        return events.find((event) => event.type === 'added' && event.job.id === watchJobId) || false;
+      }, 8000);
+      equal('the added event belongs to the watched queue', added.job.printerName, testPrinter);
+      equal('an added job carries no previous snapshot', added.previous, null);
+
+      printing.cancelJob(testPrinter, watchJobId);
+
+      // Winspool reports the cancellation by dropping the job from the listing,
+      // while a queue that keeps its history may report a terminal state first:
+      // both are accepted, but the job must end up gone either way.
+      const gone = await waitFor('the watch reports the cancelled job', () => {
+        const event = events.find(
+          (entry) =>
+            entry.job.id === watchJobId &&
+            (entry.type === 'removed' ||
+              (entry.type === 'changed' &&
+                ['canceled', 'aborted', 'completed'].includes(entry.job.state)))
+        );
+        if (!event) {
+          return false;
+        }
+        const stillListed = printing.getJobs(testPrinter, true).some((job) => job.id === watchJobId);
+        return stillListed ? false : event;
+      }, 8000);
+      if (gone.type === 'removed') {
+        equal('a removed job is its own previous snapshot', gone.previous.id, watchJobId);
+      } else {
+        ok('the watch reported the cancellation as a state change', gone.previous !== null);
+      }
+
+      handle.stop();
+      handle.stop(); // stopping twice must not throw
+      ok('stop() is idempotent', events.every((event) => event.type !== 'error'));
+    } finally {
+      try {
+        printing.setJob(testPrinter, watchJobId, 'DELETE');
+      } catch (error) {
+        // Already gone: the cancel above did it.
+      }
+      printing.resumeQueue(testPrinter);
+    }
+  }
+
+  /* ---------------------------------------------------------------- */
   /* queue administration                                             */
   /* ---------------------------------------------------------------- */
 
