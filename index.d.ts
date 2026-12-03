@@ -132,6 +132,37 @@ export interface PrinterDevMode {
 }
 
 /**
+ * What a queue can do, as opposed to how it is currently configured
+ * (`PrinterDevMode`). Arrays are empty when the queue does not report that
+ * capability, so a UI can offer a drop-down from a non-empty array and fall
+ * back to something else when it is empty.
+ */
+export interface PrinterCapabilities {
+  /** Canonical paper names ("A4", "LETTER"...) or the text of the driver. */
+  paperSizes: string[];
+  /** "Plain", "Glossy"... */
+  mediaTypes: string[];
+  /** "Auto", "Tray 1", "Manual"... */
+  inputSlots: string[];
+  /**
+   * Subset of the `PrinterDevMode.duplex` vocabulary. Always contains
+   * "SIMPLEX"; "VERTICAL" and "HORIZONTAL" only when the queue reports duplex.
+   */
+  duplexModes: Array<'SIMPLEX' | 'VERTICAL' | 'HORIZONTAL' | (string & {})>;
+  /** Always contains "MONOCHROME"; "COLOR" when the queue reports colour. */
+  colorModes: Array<'MONOCHROME' | 'COLOR' | (string & {})>;
+  /** Supported resolutions in dots per inch, empty when unknown. */
+  resolutions: Array<{ x: number; y: number }>;
+  /** True when page ranges can be set per job (CUPS; false on Windows). */
+  pageRanges: boolean;
+  /**
+   * What the platform reported, without normalisation: PPD option keywords on
+   * CUPS, IPP attribute values for raw queues, the driver strings on Windows.
+   */
+  raw: Record<string, string[]>;
+}
+
+/**
  * Driver options: { optionKeyword: { choice: isSelected } }.
  *
  * CUPS fills this from the PPD, so exactly one choice per keyword is selected.
@@ -183,6 +214,9 @@ export function getPrinter(printerName: string): PrinterInfo;
 
 /** Default configuration of a queue. */
 export function getPrinterDevMode(printerName: string): PrinterDevMode;
+
+/** What a queue can do: the available values, not the current defaults. */
+export function getPrinterCapabilities(printerName: string): PrinterCapabilities;
 
 /**
  * Driver options of a queue. Empty object for queues without driver options
@@ -278,6 +312,7 @@ declare const printing: {
   getDefaultPrinter: typeof getDefaultPrinter;
   getPrinter: typeof getPrinter;
   getPrinterDevMode: typeof getPrinterDevMode;
+  getPrinterCapabilities: typeof getPrinterCapabilities;
   getPrinterDriverOptions: typeof getPrinterDriverOptions;
   getJobs: typeof getJobs;
   getJob: typeof getJob;

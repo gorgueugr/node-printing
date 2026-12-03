@@ -184,6 +184,46 @@ async function main() {
   const driverOptions = printing.getPrinterDriverOptions(testPrinter);
   ok('getPrinterDriverOptions() returns an object', typeof driverOptions === 'object');
 
+  /* ---------------------------------------------------------------- */
+  /* printer capabilities                                             */
+  /* ---------------------------------------------------------------- */
+
+  const capabilities = printing.getPrinterCapabilities(testPrinter);
+  console.log('       capabilities ' + JSON.stringify(capabilities));
+  ok('getPrinterCapabilities() returns an object', typeof capabilities === 'object');
+  // The shape is the contract: every field present, every list an array of
+  // strings (empty when the queue does not report that capability).
+  for (const field of ['paperSizes', 'mediaTypes', 'inputSlots', 'duplexModes', 'colorModes']) {
+    ok(field + ' is an array of strings',
+       Array.isArray(capabilities[field]) &&
+         capabilities[field].every((value) => typeof value === 'string' && value.length > 0));
+  }
+  ok('resolutions is an array of {x,y} pairs',
+     Array.isArray(capabilities.resolutions) &&
+       capabilities.resolutions.every(
+         (entry) => Number.isInteger(entry.x) && Number.isInteger(entry.y) && entry.x > 0
+       ));
+  ok('pageRanges is a boolean', typeof capabilities.pageRanges === 'boolean');
+  ok('raw is an object', typeof capabilities.raw === 'object' && capabilities.raw !== null);
+  // One sided printing and grey are things every device can do.
+  ok('duplexModes always lists SIMPLEX', capabilities.duplexModes.includes('SIMPLEX'));
+  ok('colorModes always lists MONOCHROME', capabilities.colorModes.includes('MONOCHROME'));
+  ok(
+    'duplexModes only uses the documented values',
+    capabilities.duplexModes.every((mode) => ['SIMPLEX', 'VERTICAL', 'HORIZONTAL'].includes(mode))
+  );
+  ok(
+    'colorModes only uses the documented values',
+    capabilities.colorModes.every((mode) => ['MONOCHROME', 'COLOR'].includes(mode))
+  );
+  // Host queues usually report nothing here; a queue that does must answer.
+  if (capabilities.mediaTypes.length > 0) {
+    console.log('       media types: ' + capabilities.mediaTypes.join(', '));
+  }
+  if (capabilities.inputSlots.length > 0) {
+    console.log('       input slots: ' + capabilities.inputSlots.join(', '));
+  }
+
   if (ppdPrinter) {
     // This queue is configured with a PPD, so every default comes from it:
     // PageSize A4, Duplex long edge and cupsPrintQuality High are set by the
@@ -216,6 +256,34 @@ async function main() {
       ppdOptions.cupsPrintQuality &&
         ppdOptions.cupsPrintQuality.High === true &&
         ppdOptions.cupsPrintQuality.Normal === false
+    );
+
+    // The same queue reports what it can do, read from the PPD choices.
+    const ppdCapabilities = printing.getPrinterCapabilities(ppdPrinter);
+    console.log('       ppd capabilities ' + JSON.stringify(ppdCapabilities));
+    ok('the PPD capabilities list A4', ppdCapabilities.paperSizes.includes('A4'));
+    ok(
+      'the PPD capabilities list the other page sizes',
+      ['A5', 'LETTER', 'LEGAL'].every((size) => ppdCapabilities.paperSizes.includes(size))
+    );
+    ok(
+      'the PPD capabilities include long edge duplex',
+      ppdCapabilities.duplexModes.includes('VERTICAL') &&
+        ppdCapabilities.duplexModes.includes('HORIZONTAL')
+    );
+    ok('the PPD capabilities list the trays', ppdCapabilities.inputSlots.includes('Tray 1'));
+    ok('the PPD capabilities list the media types', ppdCapabilities.mediaTypes.includes('Glossy'));
+    ok(
+      'the PPD capabilities list the resolutions',
+      ppdCapabilities.resolutions.some((entry) => entry.x === 600 && entry.y === 600)
+    );
+    ok('the PPD capabilities list the colour modes', ppdCapabilities.colorModes.includes('COLOR'));
+    equal('the PPD capabilities report page range support', ppdCapabilities.pageRanges, true);
+    ok(
+      'the raw capabilities keep the PPD keywords',
+      Array.isArray(ppdCapabilities.raw.PageSize) &&
+        ppdCapabilities.raw.PageSize.includes('A4') &&
+        ppdCapabilities.raw.Duplex.includes('DuplexNoTumble')
     );
   } else {
     console.log('no PRINTING_TEST_PPD_PRINTER set: PPD checks skipped');
