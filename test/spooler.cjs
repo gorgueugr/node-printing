@@ -496,7 +496,7 @@ async function main() {
 
       handle.stop();
       handle.stop(); // stopping twice must not throw
-      ok('stop() is idempotent', events.every((event) => event.type !== 'error'));
+      ok('the watch reported no error events', events.every((event) => event.type !== 'error'));
     } finally {
       try {
         printing.setJob(testPrinter, watchJobId, 'DELETE');
