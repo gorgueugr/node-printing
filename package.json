@@ -20,6 +20,7 @@
     "index.cjs",
     "index.d.ts",
     "lib/",
+    "prebuilds/",
     "src/",
     "binding.gyp",
     "README.md",
@@ -31,7 +32,8 @@
     "configure": "node-gyp configure",
     "build": "node-gyp build",
     "rebuild": "node-gyp rebuild",
-    "install": "node-gyp rebuild",
+    "install": "node lib/install.cjs",
+    "prebuilds": "prebuildify --napi --strip --name nodeprinting",
     "test": "node test/smoke.cjs && node test/spooler.cjs",
     "test:smoke": "node test/smoke.cjs",
     "test:spooler": "node test/spooler.cjs",
@@ -74,6 +76,8 @@
     "node-addon-api": "^8.3.0"
   },
   "devDependencies": {
-    "node-gyp": "^12.1.0"
+    "node-gyp": "^12.1.0",
+    "node-gyp-build": "^4.8.4",
+    "prebuildify": "^6.0.1"
   }
 }
