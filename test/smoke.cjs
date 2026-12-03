@@ -47,6 +47,7 @@ const api = [
   'getSupportedQueueActions',
   'getSupportedPrintFormats',
   'getSupportedPrintOptions',
+  'watchJobs',
   'printDirect',
   'printDirectAsync',
   'printFile',
@@ -263,6 +264,55 @@ check('the async print functions return promises', () => {
   );
 });
 
+check('watchJobs validates its arguments', () => {
+  assert.throws(() => printing.watchJobs(42, () => {}), /printerName must be a string or undefined/);
+  assert.throws(() => printing.watchJobs(), /callback must be a function/);
+  assert.throws(() => printing.watchJobs('printer'), /callback must be a function/);
+  assert.throws(() => printing.watchJobs('printer', 'not-a-function'), /callback must be a function/);
+  assert.throws(() => printing.watchJobs(undefined, () => {}, 'soon'), /options must be an object/);
+  assert.throws(() => printing.watchJobs(undefined, () => {}, []), /options must be an object/);
+  assert.throws(() => printing.watchJobs(undefined, () => {}, { intervalMs: 50 }), /intervalMs must be a number >= 100/);
+  assert.throws(() => printing.watchJobs(undefined, () => {}, { intervalMs: '1000' }), /intervalMs must be a number/);
+  assert.throws(() => printing.watchJobs(undefined, () => {}, { intervalMs: NaN }), /intervalMs must be a number/);
+  assert.throws(
+    () => printing.watchJobs(undefined, () => {}, { includeCompleted: 'yes' }),
+    /includeCompleted must be a boolean/
+  );
+});
+
+check('watchJobs returns a handle whose stop() is idempotent', () => {
+  const events = [];
+  const handle = printing.watchJobs(undefined, (event) => events.push(event), { intervalMs: 100 });
+  assert.equal(typeof handle, 'object', 'the handle must be an object');
+  assert.equal(typeof handle.stop, 'function', 'the handle must have a stop() method');
+  handle.stop();
+  handle.stop(); // stopping twice must not throw
+  assert.equal(events.length, 0, 'a stopped watch must not deliver events');
+});
+
+// Without a printer, an unknown queue is the cheapest way to reach the error
+// path: the watch must report it and give up after five failures in a row.
+const watchErrorCheck = new Promise((resolve) => {
+  const events = [];
+  let timeout;
+  const handle = printing.watchJobs(
+    'node-printing-no-such-queue',
+    (event) => {
+      events.push(event);
+      if (events.length === 5) {
+        handle.stop();
+        clearTimeout(timeout);
+        resolve(events);
+      }
+    },
+    { intervalMs: 100 }
+  );
+  timeout = setTimeout(() => {
+    handle.stop();
+    resolve(events);
+  }, 5000);
+});
+
 const esmEntry = path.join(__dirname, '..', 'index.js');
 const esmCheck = import(pathToFileURL(esmEntry).href).then((module) => {
   check('the ES module entry point exposes the same API', () => {
@@ -278,6 +328,20 @@ Promise.resolve(esmCheck)
     failures++;
     console.error('  FAIL esm entry point: ' + error.message);
   })
+  .then(() =>
+    watchErrorCheck.then((events) => {
+      check('watchJobs reports spooler errors and stops after five in a row', () => {
+        assert.equal(events.length, 5, 'five consecutive failures must be reported, got ' + events.length);
+        for (const event of events) {
+          assert.equal(event.type, 'error', 'every event must be an error');
+          assert.ok(event.error instanceof Error, 'the error must be an Error');
+          assert.ok(event.error.message.length > 0, 'the error must carry a message');
+        }
+        assert.equal(events[0].fatal, false, 'a first failure must not be fatal');
+        assert.equal(events[4].fatal, true, 'the fifth failure must be fatal');
+      });
+    })
+  )
   .then(() => {
     if (failures > 0) {
       console.error('smoke test: ' + failures + ' failure(s)');

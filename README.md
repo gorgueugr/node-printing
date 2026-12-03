@@ -39,14 +39,15 @@ printing.setJob('office', jobId, 'CANCEL');
 4. [Data types](#data-types)
 5. [Job commands and print formats per platform](#job-commands-and-print-formats-per-platform)
 6. [Asynchronous printing](#asynchronous-printing)
-7. [Per job print options](#per-job-print-options)
-8. [Printer capabilities](#printer-capabilities)
-9. [Queue administration](#queue-administration)
-10. [Errors](#errors)
-11. [Testing](#testing)
-12. [Architecture](#architecture)
-13. [Migrating from the 1.x API](#migrating-from-the-1x-api)
-14. [Limitations](#limitations)
+7. [Watching jobs](#watching-jobs)
+8. [Per job print options](#per-job-print-options)
+9. [Printer capabilities](#printer-capabilities)
+10. [Queue administration](#queue-administration)
+11. [Errors](#errors)
+12. [Testing](#testing)
+13. [Architecture](#architecture)
+14. [Migrating from the 1.x API](#migrating-from-the-1x-api)
+15. [Limitations](#limitations)
 
 ---
 
@@ -184,6 +185,7 @@ import { getPrinters, printFile } from 'node-printing';
 | `printFile(filename, docName, printerName, type[, options])` | Sends a file without loading it into memory. Returns the job id. |
 | `printFileAsync(filename, docName, printerName, type[, options])` | Same, asynchronous: returns `Promise<number>`. |
 | `getSupportedPrintOptions()` | Per job options honoured on this platform. |
+| `watchJobs([printerName], callback[, options])` | Watches the queues and calls back with `added`, `changed`, `removed` and `error` events. Returns a handle with `stop()`. |
 
 Notes:
 
@@ -315,6 +317,72 @@ thread pool and return a promise:
 ```js
 const jobId = await printing.printDirectAsync(bigBuffer, 'office', 'big-report.ps', 'POSTSCRIPT');
 ```
+
+## Watching jobs
+
+Polling `getJobs()` by hand means picking an interval and diffing the results
+yourself. `watchJobs` does that for you: it lists the watched queues every
+`intervalMs`, compares the jobs by id against the previous poll and reports what
+happened.
+
+```js
+const handle = printing.watchJobs(
+  'office', // a queue name; pass undefined to watch every queue
+  (event) => {
+    switch (event.type) {
+      case 'added':
+        console.log(`#${event.job.id} queued: ${event.job.name}`);
+        break;
+      case 'changed':
+        console.log(`#${event.job.id} ${event.previous.state} -> ${event.job.state}`);
+        break;
+      case 'removed':
+        console.log(`#${event.job.id} left the queue (last state ${event.job.state})`);
+        break;
+      case 'error':
+        console.error('spooler error:', event.error.message);
+        break;
+    }
+  },
+  { intervalMs: 1000, includeCompleted: false } // both optional
+);
+
+// when the watch is no longer needed
+handle.stop();
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `intervalMs` | `1000` | Poll interval in milliseconds, at least `100`. |
+| `includeCompleted` | `false` | Also list completed jobs, so their last state change and their removal are reported. |
+
+The events are:
+
+| Event | When | `job` | `previous` |
+| --- | --- | --- | --- |
+| `added` | A job id appears in the listing. | The new job. | `null`. |
+| `changed` | `state` or `status` of a known job differs. | The job now. | The job from the previous poll. |
+| `removed` | A known job id is no longer listed. | Its last snapshot. | The same snapshot. |
+| `error` | The spooler call failed. | — | — (`error` carries the `Error`, plus `fatal`). |
+
+Semantics worth knowing:
+
+- The first poll is a baseline: jobs already queued when the watch starts produce
+  no `added` event, so the callback only sees what changes from then on.
+- `changed` is driven by `state` and `status` only, not by progress counters. For
+  page level progress read `job.pagesPrinted` and compare it yourself.
+- The timer is **unref'ed**: a script whose only remaining work is a watch exits
+  on its own instead of being kept alive by the interval. Call `handle.stop()`
+  when the watch should end while the process keeps running; `stop()` is
+  idempotent, so calling it twice is harmless.
+- Spooler failures (a queue that disappeared, a stopped CUPS daemon) are reported
+  as `{ type: 'error', error }` events; they are never thrown and never kill the
+  process. The watch keeps polling and forgets the failure on the next successful
+  poll, and after **five failures in a row** it stops itself and the last event
+  carries `fatal: true`, so a dead spooler does not make it spin forever.
+- Arguments are validated before anything starts: `printerName` must be a string
+  or `undefined`, `callback` must be a function, `intervalMs` must be a number
+  `>= 100` and `includeCompleted` a boolean. A bad argument throws a `TypeError`.
 
 ## Per job print options
 

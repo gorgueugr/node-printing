@@ -27,6 +27,7 @@ export const getSupportedJobCommands = api.getSupportedJobCommands;
 export const getSupportedQueueActions = api.getSupportedQueueActions;
 export const getSupportedPrintFormats = api.getSupportedPrintFormats;
 export const getSupportedPrintOptions = api.getSupportedPrintOptions;
+export const watchJobs = api.watchJobs;
 export const printDirect = api.printDirect;
 export const printDirectAsync = api.printDirectAsync;
 export const printFile = api.printFile;

@@ -29,7 +29,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of every queue without polling by hand. It emits `added`, `changed` and
   `removed` events with the job and the previous snapshot, reports spooler
   failures as `error` events without killing the process, gives up after five
-  consecutive failures, and returns a handle whose `stop()` is idempotent. The
+  consecutive failures (the last one carries `fatal: true`), and returns a
+  handle whose `stop()` is idempotent. The
   first poll is a baseline, so jobs already queued emit nothing, and the timer is
   unref'ed, so a script that only watches still exits.
 - Prebuilt addons for Windows x64, Linux x64 (glibc) and macOS on Intel and
@@ -40,7 +41,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `npm run prebuilds` (prebuildify with `--napi --strip`) and a CI matrix job
   that builds one prebuild per platform and hands the artifacts to the package
   job.
-- `PrinterCapabilities`, `JobEvent` and `JobWatchOptions` types in `index.d.ts`,
+- `PrinterCapabilities`, `JobEvent`, `JobWatchOptions` and `JobWatchHandle`
+  types in `index.d.ts`,
   plus README sections "Printer capabilities" and "Watching jobs".
 
 ### Changed
