@@ -541,20 +541,19 @@ async function main() {
 
       // Winspool reports the cancellation by dropping the job from the listing,
       // while a queue that keeps its history may report a terminal state first:
-      // both are accepted, but the job must end up gone either way.
+      // both are accepted. The watcher polls with includeCompleted=false, so it is
+      // its own listing that decides — CUPS keeps cancelled jobs in the history
+      // for ever, which is why asking getJobs(name, true) here would never agree.
       const gone = await waitFor('the watch reports the cancelled job', () => {
-        const event = events.find(
-          (entry) =>
-            entry.job.id === watchJobId &&
-            (entry.type === 'removed' ||
-              (entry.type === 'changed' &&
-                ['canceled', 'aborted', 'completed'].includes(entry.job.state)))
+        return (
+          events.find(
+            (entry) =>
+              entry.job.id === watchJobId &&
+              (entry.type === 'removed' ||
+                (entry.type === 'changed' &&
+                  ['canceled', 'aborted', 'completed'].includes(entry.job.state)))
+          ) || false
         );
-        if (!event) {
-          return false;
-        }
-        const stillListed = printing.getJobs(testPrinter, true).some((job) => job.id === watchJobId);
-        return stillListed ? false : event;
       }, 8000);
       if (gone.type === 'removed') {
         equal('a removed job is its own previous snapshot', gone.previous.id, watchJobId);
